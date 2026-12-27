@@ -5,13 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/meoyawn/rulaw/internal/web"
 )
 
 // DefaultBaseURL is the portal's API root.
@@ -20,23 +20,25 @@ const DefaultBaseURL = "http://actual.pravo.gov.ru:8000/api/ebpi/"
 // DefaultCodesPage is the portal's official list of codes.
 const DefaultCodesPage = "http://pravo.gov.ru/codex/"
 
-const attempts = 4
-
-// Client fetches portal JSON. HTTP must be set by the caller.
+// Client fetches portal JSON.
 type Client struct {
-	HTTP      *http.Client
+	Web       *web.Client
 	BaseURL   string
 	CodesPage string
-	// RetryDelay is the pause before the second attempt; it doubles afterwards.
-	RetryDelay time.Duration
 }
 
 // Redaction is the version of an act that is in force.
 type Redaction struct {
-	ID   int64
-	Date string // YYYY-MM-DD
-	Next string // date of the nearest future redaction, if the portal has one
+	ID       int64
+	Date     string // YYYY-MM-DD
+	Next     string // date of the nearest future redaction, if the portal has one
+	Contents bool   // the portal has finished the table of contents
+	State    string // what the portal says instead of "Действует", when the act is no longer in force
 }
+
+// inForce marks one redaction of an act. The portal also has a flag "actual",
+// but it is false for acts that were never amended.
+const inForce = "актуальная"
 
 // Current returns the only redaction marked as in force. The first entry of
 // the portal's list may be a future one, so order is never trusted.
@@ -53,7 +55,8 @@ func (c *Client) Current(ctx context.Context, hash string) (Redaction, error) {
 		Redactions []struct {
 			ID       int64  `json:"redid"`
 			Date     string `json:"reddate"` // YYYYMMDD
-			Actual   bool   `json:"actual"`
+			Status   string `json:"redstatus"`
+			State    string `json:"statename"`
 			Complete bool   `json:"contentcomplete"`
 		} `json:"redactions"`
 	}
@@ -63,18 +66,18 @@ func (c *Client) Current(ctx context.Context, hash string) (Redaction, error) {
 	var current Redaction
 	found := 0
 	for _, r := range reply.Redactions {
-		if !r.Actual {
+		if r.Status != inForce {
 			continue
 		}
 		found++
-		if !r.Complete {
-			return Redaction{}, fmt.Errorf("redaction %d of %s: portal marks its content as incomplete", r.ID, hash)
-		}
 		date, err := isoDate(r.Date)
 		if err != nil {
 			return Redaction{}, fmt.Errorf("redaction %d of %s: %w", r.ID, hash, err)
 		}
-		current = Redaction{ID: r.ID, Date: date}
+		current = Redaction{ID: r.ID, Date: date, Contents: r.Complete}
+		if !strings.HasPrefix(r.State, "Действует") {
+			current.State = r.State
+		}
 	}
 	if found != 1 {
 		return Redaction{}, fmt.Errorf("redactions of %s: %d marked as current among %d, want exactly 1", hash, found, len(reply.Redactions))
@@ -100,7 +103,7 @@ var catalogLink = regexp.MustCompile(`content\.html#hash=([0-9a-f]{64})[^>]*clas
 
 // Catalog lists the codes on the portal's codes page: hash to title.
 func (c *Client) Catalog(ctx context.Context) (map[string]string, error) {
-	body, err := c.once(ctx, c.CodesPage)
+	body, err := c.Web.Get(ctx, c.CodesPage, nil)
 	if err != nil {
 		return nil, fmt.Errorf("codes page %s: %w", c.CodesPage, err)
 	}
@@ -126,49 +129,10 @@ func (c *Client) Contents(ctx context.Context, redaction int64) ([]byte, error) 
 
 func (c *Client) get(ctx context.Context, path string, query url.Values) ([]byte, error) {
 	query.Set("bpa", "ebpi")
-	address := c.BaseURL + path + "?" + query.Encode()
-	delay := c.RetryDelay
-	var last error
-	for attempt := range attempts {
-		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(delay):
-			}
-			delay *= 2
+	return c.Web.Get(ctx, c.BaseURL+path+"?"+query.Encode(), func(body []byte) error {
+		if !json.Valid(body) {
+			return fmt.Errorf("reply of %d bytes is not valid JSON", len(body))
 		}
-		body, err := c.once(ctx, address)
-		if err == nil && !json.Valid(body) {
-			err = fmt.Errorf("reply of %d bytes is not valid JSON", len(body))
-		}
-		if err == nil {
-			return body, nil
-		}
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		last = err
-	}
-	return nil, fmt.Errorf("portal request %s failed %d times: %w", path, attempts, last)
-}
-
-func (c *Client) once(ctx context.Context, address string) ([]byte, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
-	if err != nil {
-		return nil, err
-	}
-	response, err := c.HTTP.Do(request)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = response.Body.Close() }()
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", response.StatusCode)
-	}
-	body, err := io.ReadAll(response.Body)
-	if err != nil {
-		return nil, err
-	}
-	return body, nil
+		return nil
+	})
 }

@@ -58,7 +58,11 @@ func parse(t *testing.T, html, contents string) (Act, error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Parse(body, []byte(`{"data":`+contents+`}`))
+	document, err := ReadPortal(body, []byte(`{"data":`+contents+`}`))
+	if err != nil {
+		return Act{}, err
+	}
+	return ParseMarkdown(document.Markdown()).Act() // the way articles reach the base
 }
 
 func TestParsePortalMarkup(t *testing.T) {

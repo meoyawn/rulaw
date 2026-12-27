@@ -16,12 +16,16 @@ import (
 	"time"
 
 	"github.com/meoyawn/rulaw/internal/builder"
+	"github.com/meoyawn/rulaw/internal/catalog"
 	"github.com/meoyawn/rulaw/internal/home"
+	"github.com/meoyawn/rulaw/internal/laws"
 	"github.com/meoyawn/rulaw/internal/pravo"
 	"github.com/meoyawn/rulaw/internal/reader"
 	"github.com/meoyawn/rulaw/internal/search"
 	"github.com/meoyawn/rulaw/internal/seed"
+	"github.com/meoyawn/rulaw/internal/sources"
 	"github.com/meoyawn/rulaw/internal/store"
+	"github.com/meoyawn/rulaw/internal/web"
 )
 
 // portal imitates actual.pravo.gov.ru for the seeded acts. Every act has the
@@ -75,7 +79,7 @@ func (p *portal) serve(w http.ResponseWriter, r *http.Request) {
 		type redaction struct {
 			ID       int    `json:"redid"`
 			Date     string `json:"reddate"`
-			Actual   bool   `json:"actual"`
+			Status   string `json:"redstatus"`
 			Complete bool   `json:"contentcomplete"`
 		}
 		var list []redaction
@@ -87,10 +91,10 @@ func (p *portal) serve(w http.ResponseWriter, r *http.Request) {
 			if d.Code == "КТМ" {
 				id = p.redaction
 				if p.next != "" { // the portal lists future redactions first
-					list = append(list, redaction{999, p.next, false, true})
+					list = append(list, redaction{999, p.next, "не вступившая", true})
 				}
 			}
-			list = append(list, redaction{id, fmt.Sprintf("2026%02d01", 1+id%12), true, true}, redaction{1, "19960101", false, true})
+			list = append(list, redaction{id, fmt.Sprintf("2026%02d01", 1+id%12), "актуальная", true}, redaction{1, "19960101", "недействующая", true})
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"redactions": list})
 	case "/api/redtext", "/api/getcontent/":
@@ -155,35 +159,57 @@ func (e *embedder) Question(_ context.Context, text string) ([]float32, error) {
 	return vector(text), nil
 }
 
+// fixture runs both steps of the pipeline: portal to texts, texts to base.
 type fixture struct {
 	t        *testing.T
 	portal   *portal
+	texts    *laws.Folder
 	embedder *embedder
 	builder  *builder.Builder
 }
 
 func newFixture(t *testing.T) *fixture {
 	p, e := newPortal(t), &embedder{}
-	return &fixture{t, p, e, &builder.Builder{
-		Dir: t.TempDir(), Embedder: e, Progress: io.Discard,
+	client := &web.Client{HTTP: p.Client()}
+	texts := &laws.Folder{
+		Dir: t.TempDir(), Progress: io.Discard,
 		Now:    func() time.Time { return time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC) },
-		Portal: &pravo.Client{HTTP: p.Client(), BaseURL: p.URL + "/api/", CodesPage: p.URL + "/codex/"},
-	}}
+		Source: &sources.Client{Web: client, Portal: &pravo.Client{Web: client, BaseURL: p.URL + "/api/", CodesPage: p.URL + "/codex/"}},
+	}
+	return &fixture{t, p, texts, e, &builder.Builder{Dir: t.TempDir(), Laws: texts.Dir, Embedder: e, Progress: io.Discard}}
+}
+
+func (f *fixture) fetch(force bool) laws.Report {
+	f.t.Helper()
+	list := "## Приложение А. Все кодексы России\n\n"
+	for _, d := range seed.Documents {
+		list += "- **" + d.Name + ":** [открыть](http://actual.pravo.gov.ru/content/content.html#hash=" + d.Hash + "&ttl=1)\n"
+	}
+	entries, err := catalog.Parse(list)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	report, err := f.texts.Fetch(f.t.Context(), entries, force)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return report
 }
 
 func (f *fixture) update(force bool) (builder.Report, error) {
 	f.t.Helper()
-	closeAll, err := f.builder.Open(f.t.Context())
+	f.fetch(force)
+	closeBase, err := f.builder.Open(f.t.Context())
 	if err != nil {
 		f.t.Fatal(err)
 	}
 	defer func() {
-		if err := closeAll(); err != nil {
+		if err := closeBase(); err != nil {
 			f.t.Error(err)
 		}
 	}()
 	f.embedder.embedded = nil
-	return f.builder.Update(f.t.Context(), force, false)
+	return f.builder.Index(f.t.Context(), force, false)
 }
 
 func (f *fixture) read(today string, use func(*reader.Reader)) {
@@ -265,7 +291,8 @@ func TestUpdateKeepsOldTextWhenNewOneLooksBroken(t *testing.T) {
 	if _, err := f.update(false); err != nil {
 		t.Fatal(err)
 	}
-	f.portal.redaction, f.portal.articles = 107, original[:1]
+	// One article of three is gone, but the text is long enough to be fetched.
+	f.portal.redaction, f.portal.articles = 107, []string{original[0], original[2] + strings.Repeat(" И ещё.", 20)}
 	report, err := f.update(false)
 	if err != nil || len(report.Failed) != 1 || report.Failed[0].Code != "КТМ" || report.Unchanged != len(seed.Documents)-1 {
 		t.Fatalf("got %+v, %v; want КТМ to fail alone", report, err)
@@ -273,7 +300,7 @@ func TestUpdateKeepsOldTextWhenNewOneLooksBroken(t *testing.T) {
 	if got := f.find("хищение", search.Words()); !reflect.DeepEqual(got, []string{"ст. 2 КТМ"}) {
 		t.Errorf("old text is lost: %v", got)
 	}
-	if report, err = f.update(true); err != nil || len(report.Updated) != 1 || report.Updated[0].Articles != 1 {
+	if report, err = f.update(true); err != nil || len(report.Updated) != 1 || report.Updated[0].Articles != 2 {
 		t.Errorf("forced update: %+v, %v", report, err)
 	}
 }
@@ -311,21 +338,6 @@ func TestReaderSeesOneRedactionDuringUpdate(t *testing.T) {
 	})
 	if got := f.find("арест", search.Words()); !reflect.DeepEqual(got, []string{"ст. 2 КТМ"}) {
 		t.Errorf("next reader does not find the new text: %v", got)
-	}
-}
-
-func TestUpdateReportsNewCodes(t *testing.T) {
-	t.Parallel()
-	f := newFixture(t)
-	hash := strings.Repeat("ab", 32)
-	first := seed.Documents[0]
-	f.portal.catalog = strings.Replace(f.portal.catalog, link(first.Hash, first.Name), link(hash, "Новый кодекс"), 1)
-	report, err := f.update(false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(report.New, map[string]string{hash: "Новый кодекс"}) || !reflect.DeepEqual(report.Unlisted, []string{first.Code}) {
-		t.Errorf("new %v, unlisted %v", report.New, report.Unlisted)
 	}
 }
 

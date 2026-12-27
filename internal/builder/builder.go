@@ -1,24 +1,20 @@
-// Package builder creates and updates the knowledge base.
+// Package builder makes the search base out of the folder with texts: the second
+// step of the pipeline. It needs no network.
 package builder
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"slices"
-	"syscall"
+	"strconv"
+	"strings"
 	"time"
 
-	"golang.org/x/sync/errgroup"
-
 	"github.com/meoyawn/rulaw/internal/act"
-	"github.com/meoyawn/rulaw/internal/corpus"
 	"github.com/meoyawn/rulaw/internal/embed"
 	"github.com/meoyawn/rulaw/internal/home"
-	"github.com/meoyawn/rulaw/internal/pravo"
+	"github.com/meoyawn/rulaw/internal/laws"
 	"github.com/meoyawn/rulaw/internal/seed"
 	"github.com/meoyawn/rulaw/internal/store"
 )
@@ -38,40 +34,27 @@ type Embedder interface {
 // Builder writes one knowledge base.
 type Builder struct {
 	Dir      string
-	Portal   *pravo.Client
+	Laws     string // folder with texts
 	Embedder Embedder
 	Progress io.Writer // human-readable progress
-	Now      func() time.Time
 
 	db *store.DB
 }
 
 const (
-	portalRequests = 3   // at once; the state portal is slow
-	minKept        = 0.9 // share of articles a new redaction must keep
-	batchSize      = 8   // fragments computed and saved at a time
-	readAhead      = 256 // fragments taken from the database at a time
+	minKept   = 0.9 // share of articles a new redaction must keep
+	batchSize = 8   // fragments computed and saved at a time
+	readAhead = 256 // fragments taken from the database at a time
 )
 
-// Open locks the data directory and opens the knowledge base in it.
+// Open opens the search base and returns a function that closes it.
 func (b *Builder) Open(ctx context.Context) (func() error, error) {
-	if err := os.MkdirAll(b.Dir, 0o755); err != nil {
-		return nil, err
-	}
-	lock, err := os.OpenFile(filepath.Join(b.Dir, "build.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	db, err := store.Create(ctx, home.Database(b.Dir))
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		_ = lock.Close()
-		return nil, fmt.Errorf("another rulaw-build is working in %s", b.Dir)
-	}
-	b.db, err = store.Create(ctx, home.Database(b.Dir))
-	if err != nil {
-		_ = lock.Close()
-		return nil, err
-	}
-	return func() error { return errors.Join(b.db.Close(), lock.Close()) }, nil
+	b.db = db
+	return db.Close, nil
 }
 
 // Update is the outcome of one act that changed.
@@ -89,89 +72,32 @@ type Failure struct {
 	Error string `json:"error"`
 }
 
-// Report sums up an update.
+// Report sums up a run.
 type Report struct {
-	Updated   []Update          `json:"updated,omitempty"`
-	Unchanged int               `json:"unchanged"`
-	Failed    []Failure         `json:"failed,omitempty"`
-	Unlisted  []string          `json:"unlisted,omitempty"` // loaded acts absent from the portal's list
-	New       map[string]string `json:"new,omitempty"`      // listed codes that are not loaded: hash to title
-	Embedded  int               `json:"embedded"`
-	Fragments int               `json:"fragments"`
-	Pending   int               `json:"pending"`
+	Updated   []Update  `json:"updated,omitempty"`
+	Unchanged int       `json:"unchanged"`
+	Failed    []Failure `json:"failed,omitempty"`
+	Embedded  int       `json:"embedded"`
+	Fragments int       `json:"fragments"`
+	Pending   int       `json:"pending"`
 }
 
-// Update loads current redactions of acts and embeds what changed. An act that
-// fails keeps its previous text and does not stop the others.
-func (b *Builder) Update(ctx context.Context, force, skipVectors bool) (Report, error) {
+// Index loads changed texts of the registered acts and embeds what changed. An
+// act that fails keeps its previous text and does not stop the others.
+func (b *Builder) Index(ctx context.Context, force, skipVectors bool) (Report, error) {
 	var report Report
 	documents, err := b.documents(ctx)
 	if err != nil {
 		return report, err
 	}
-	b.compareCatalog(ctx, documents, &report)
-
-	type fetched struct {
-		redaction pravo.Redaction
-		parsed    *act.Act // nil when the loaded text is still current
-		err       error
+	manifest, err := laws.Load(b.Laws)
+	if err != nil {
+		return report, fmt.Errorf("no texts to index, run rulaw-build fetch first: %w", err)
 	}
-	results := make([]fetched, len(documents))
-	var group errgroup.Group
-	group.SetLimit(portalRequests)
-	for i, d := range documents {
-		group.Go(func() error {
-			r := &results[i]
-			if r.redaction, r.err = b.Portal.Current(ctx, d.Hash); r.err != nil {
-				return nil
-			}
-			if r.redaction.ID == d.Redaction && d.Parser == act.Version {
-				return nil
-			}
-			b.progress("%s: loading the redaction of %s", d.Code, r.redaction.Date)
-			raw, err := corpus.Fetch(ctx, b.Portal, b.raw(), d.Code, r.redaction)
-			if err != nil {
-				r.err = err
-				return nil
-			}
-			parsed, err := act.Parse(raw.Text, raw.Contents)
-			r.parsed, r.err = &parsed, err
-			return nil
-		})
-	}
-	_ = group.Wait() // failures are kept per act
-	if ctx.Err() != nil {
-		return report, ctx.Err()
-	}
-
-	now := b.Now().Format(time.RFC3339)
-	for i, d := range documents {
-		r := results[i]
-		if r.err == nil && r.parsed != nil && !force {
-			r.err = plausible(d, *r.parsed)
-		}
-		if r.err != nil {
-			report.Failed = append(report.Failed, Failure{d.Code, r.err.Error()})
-			continue
-		}
-		if r.parsed == nil {
-			if err := b.db.Checked(ctx, d.Code, r.redaction.Next, now); err != nil {
-				return report, err
-			}
-			report.Unchanged++
-			continue
-		}
-		changes, err := b.db.Replace(ctx, d, store.Loaded{
-			Redaction: r.redaction.ID, RedactionDate: r.redaction.Date, NextDate: r.redaction.Next,
-			CheckedAt: now, Parser: act.Version,
-		}, Model.File, *r.parsed)
-		if err != nil {
-			return report, fmt.Errorf("save %s: %w", d.Code, err)
-		}
-		if err := corpus.Prune(b.raw(), d.Code, r.redaction); err != nil {
+	for _, d := range documents {
+		if err := b.indexAct(ctx, d, manifest, force, &report); err != nil {
 			return report, err
 		}
-		report.Updated = append(report.Updated, Update{d.Code, d.RedactionDate, r.redaction.Date, len(r.parsed.Articles), changes})
 	}
 	if !skipVectors {
 		if report.Embedded, err = b.Embed(ctx); err != nil {
@@ -180,6 +106,57 @@ func (b *Builder) Update(ctx context.Context, force, skipVectors bool) (Report, 
 	}
 	report.Fragments, report.Pending, err = b.db.Embeddings(ctx)
 	return report, err
+}
+
+func (b *Builder) indexAct(ctx context.Context, d store.Document, manifest laws.Manifest, force bool, report *Report) error {
+	fail := func(err error) error {
+		report.Failed = append(report.Failed, Failure{d.Code, err.Error()})
+		return ctx.Err()
+	}
+	source, ok := find(manifest, d.Hash)
+	if !ok {
+		return fail(fmt.Errorf("%s has no text of this act, its address must be in SOURCES.md", b.Laws))
+	}
+	redaction, err := strconv.ParseInt(source.Key, 10, 64)
+	if err != nil {
+		return fail(fmt.Errorf("redaction %q of %s: %w", source.Key, source.Path, err))
+	}
+	if redaction == d.Redaction && d.Parser == act.Version {
+		report.Unchanged++
+		return b.db.Checked(ctx, d.Code, source.Next, source.CheckedAt)
+	}
+	text, err := laws.Read(b.Laws, source)
+	if err != nil {
+		return fail(err)
+	}
+	parsed, err := text.Act()
+	if err != nil {
+		return fail(fmt.Errorf("%s: %w", source.Path, err))
+	}
+	if !force {
+		if err := plausible(d, parsed); err != nil {
+			return fail(err)
+		}
+	}
+	changes, err := b.db.Replace(ctx, d, store.Loaded{
+		Redaction: redaction, RedactionDate: source.Date, NextDate: source.Next,
+		CheckedAt: source.CheckedAt, Parser: act.Version,
+	}, Model.File, parsed)
+	if err != nil {
+		return fmt.Errorf("save %s: %w", d.Code, err)
+	}
+	b.progress("%s: loaded the redaction of %s", d.Code, source.Date)
+	report.Updated = append(report.Updated, Update{d.Code, d.RedactionDate, source.Date, len(parsed.Articles), changes})
+	return nil
+}
+
+func find(manifest laws.Manifest, hash string) (laws.Act, bool) {
+	for address, a := range manifest.Acts {
+		if strings.Contains(address, "hash="+hash) {
+			return a, true
+		}
+	}
+	return laws.Act{}, false
 }
 
 // plausible refuses a redaction that lost many articles: most likely the
@@ -202,23 +179,6 @@ func (b *Builder) documents(ctx context.Context) ([]store.Document, error) {
 		}
 	}
 	return b.db.Documents(ctx)
-}
-
-// compareCatalog notices codes that were adopted or replaced. The list only
-// informs, so its failure is not an error.
-func (b *Builder) compareCatalog(ctx context.Context, documents []store.Document, report *Report) {
-	listed, err := b.Portal.Catalog(ctx)
-	if err != nil {
-		b.progress("cannot compare with the portal's list: %v", err)
-		return
-	}
-	for _, d := range documents {
-		if _, ok := listed[d.Hash]; !ok {
-			report.Unlisted = append(report.Unlisted, d.Code)
-		}
-		delete(listed, d.Hash)
-	}
-	report.New = listed
 }
 
 // Embed computes missing vectors. Each finished batch is saved at once, so an
@@ -268,13 +228,17 @@ func (b *Builder) saveModel(ctx context.Context) error {
 	return b.db.SetModel(ctx, Model)
 }
 
-// Add registers an act; the next update loads it.
+// Add registers an act for search; the next run of Index loads it.
 func (b *Builder) Add(ctx context.Context, code, name, hash string) error {
 	if _, err := b.documents(ctx); err != nil {
 		return err
 	}
-	if _, err := b.Portal.Current(ctx, hash); err != nil {
-		return fmt.Errorf("the portal does not serve %s: %w", hash, err)
+	manifest, err := laws.Load(b.Laws)
+	if err != nil {
+		return err
+	}
+	if _, ok := find(manifest, hash); !ok {
+		return fmt.Errorf("%s has no text of %s: add the act to SOURCES.md and run rulaw-build fetch", b.Laws, hash)
 	}
 	return b.db.AddDocument(ctx, code, name, hash)
 }
@@ -283,8 +247,6 @@ func (b *Builder) Add(ctx context.Context, code, name, hash string) error {
 func (b *Builder) Remove(ctx context.Context, code string) error {
 	return b.db.RemoveDocument(ctx, code)
 }
-
-func (b *Builder) raw() string { return filepath.Join(b.Dir, "raw") }
 
 func (b *Builder) progress(format string, args ...any) {
 	_, _ = fmt.Fprintf(b.Progress, format+"\n", args...)

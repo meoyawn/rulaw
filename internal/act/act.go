@@ -58,28 +58,28 @@ const (
 	attachmentUnit = "вложение" // "Примечание" of an article, sometimes filed under its chapter
 )
 
-var (
-	articleID     = regexp.MustCompile(`(?:^|_)a(\d[^_]*)$`)
-	insideArticle = regexp.MustCompile(`^((?:.*?_)?a\d[^_]*)_`)
-)
+var insideArticle = regexp.MustCompile(`^((?:.*?_)?a\d[^_]*)_`)
 
-// Parse combines the portal's text and table of contents replies.
-func Parse(textJSON, contentsJSON []byte) (Act, error) {
+// ReadPortal combines the portal's text and table of contents replies.
+func ReadPortal(textJSON, contentsJSON []byte) (Document, error) {
 	var text struct {
 		HTML string `json:"redtext"`
 	}
 	if err := json.Unmarshal(textJSON, &text); err != nil {
-		return Act{}, fmt.Errorf("text reply: %w", err)
+		return Document{}, fmt.Errorf("text reply: %w", err)
 	}
 	var contents struct {
 		Nodes []node `json:"data"`
 	}
 	if err := json.Unmarshal(contentsJSON, &contents); err != nil {
-		return Act{}, fmt.Errorf("contents reply: %w", err)
+		return Document{}, fmt.Errorf("contents reply: %w", err)
+	}
+	if contents.Nodes == nil { // short decrees come without a table of contents
+		return ReadHTML(text.HTML)
 	}
 	blocks, err := readBlocks(text.HTML)
 	if err != nil {
-		return Act{}, err
+		return Document{}, err
 	}
 	position := make(map[string]int, len(blocks))
 	signature := len(blocks) // "Президент Российской Федерации …" closes the last article
@@ -94,118 +94,63 @@ func Parse(textJSON, contentsJSON []byte) (Act, error) {
 
 	// The portal lists some entries out of order and files some articles past
 	// their chapter, so nesting comes from positions in the text, not from ids.
-	var headings, strays []node
+	headings, strays := map[int]node{}, map[int]node{}
 	inside := map[string][]node{} // article id to its parts, points, notes
 	for _, n := range contents.Nodes {
 		if match := insideArticle.FindStringSubmatch(n.ID); match != nil {
 			inside[match[1]] = append(inside[match[1]], n)
 			continue
 		}
-		if _, ok := position[n.First]; !ok {
-			return Act{}, fmt.Errorf("contents entry %s (%s) starts at paragraph %s, which the text lacks", n.ID, n.Caption, n.First)
+		at, ok := position[n.First]
+		if !ok {
+			return Document{}, fmt.Errorf("contents entry %s (%s) starts at paragraph %s, which the text lacks", n.ID, n.Caption, n.First)
 		}
-		if n.Unit == attachmentUnit {
-			strays = append(strays, n)
-			continue
+		switch {
+		case n.Unit == attachmentUnit:
+			strays[at] = n
+		case strings.HasPrefix(n.Caption, "$"), strings.HasPrefix(n.Caption, "*"):
+			// A point outside articles: its number is in the text already.
+		default:
+			headings[at] = n
 		}
-		headings = append(headings, n)
-	}
-	slices.SortStableFunc(headings, func(a, b node) int { return position[a.First] - position[b.First] })
-
-	result := Act{}
-	var path []node // structural nodes open around the current heading
-	for i, n := range headings {
-		if n.Unit != articleUnit {
-			for len(path) > 0 && path[len(path)-1].Level >= n.Level {
-				path = path[:len(path)-1]
-			}
-			path = append(path, n)
-			continue
-		}
-		end := len(blocks)
-		if i+1 < len(headings) {
-			end = position[headings[i+1].First]
-		}
-		if position[n.First] < signature {
-			end = min(end, signature)
-		}
-		units := inside[n.ID]
-		for _, stray := range strays {
-			if at := position[stray.First]; at > position[n.First] && at < end {
-				stray.Level = n.Level + 1
-				units = append(units, stray)
-			}
-		}
-		article, err := readArticle(n, units, path, blocks, position[n.First], end, position)
-		if err != nil {
-			return Act{}, err
-		}
-		result.Articles = append(result.Articles, article)
-	}
-	if len(result.Articles) == 0 {
-		return Act{}, fmt.Errorf("no articles among %d contents entries", len(contents.Nodes))
-	}
-	return result, nil
-}
-
-func readArticle(n node, inside, path []node, blocks []block, begin, end int, position map[string]int) (Article, error) {
-	match := articleID.FindStringSubmatch(n.ID)
-	if match == nil {
-		return Article{}, fmt.Errorf("article entry %q (%s) has no number in its id", n.ID, n.Caption)
-	}
-	article := Article{
-		Number: strings.ReplaceAll(strings.ReplaceAll(match[1], "~", ""), ":", "."),
-		Title:  articleTitle(blocks[begin].text),
-	}
-	for _, p := range path {
-		article.Path = append(article.Path, captionText(p.Caption))
 	}
 
+	var document Document
+	var article node // around the current block
 	labels := map[int]string{}
-	for _, unit := range inside {
-		if unit.Level != n.Level+1 {
-			continue
+	for i, b := range blocks {
+		out := Block{Text: b.text, Notes: b.notes, Row: b.row, Signature: i == signature}
+		if i == signature {
+			article = node{}
 		}
-		at, ok := position[unit.First]
-		if !ok || at < begin || at >= end {
-			return Article{}, fmt.Errorf("unit %s starts at %s, outside its article", unit.ID, unit.First)
-		}
-		labels[at] = strings.ToLower(strings.TrimPrefix(captionText(unit.Caption), "$"))
-	}
-	for i := begin; i < end; i++ {
-		b := blocks[i]
-		for _, note := range b.notes {
-			if !isHistory(note) {
-				article.Notes = append(article.Notes, note)
+		if n, ok := headings[i]; ok {
+			out.Level, out.Row = min(n.Level+1, maxLevel), false
+			if n.Unit == articleUnit {
+				article = n
+				clear(labels)
+				for _, unit := range inside[n.ID] {
+					if at, ok := position[unit.First]; ok && unit.Level == n.Level+1 {
+						labels[at] = strings.ToLower(strings.TrimPrefix(captionText(unit.Caption), "$"))
+					}
+				}
+			} else {
+				article = node{}
+				out.Text = captionText(n.Caption)
 			}
+		} else if n, ok := strays[i]; ok {
+			if article.ID != "" {
+				out.Label = strings.ToLower(captionText(n.Caption))
+			} else {
+				out.Level, out.Text, out.Row = min(n.Level+1, maxLevel), captionText(n.Caption), false
+			}
+		} else if article.ID != "" {
+			out.Label = labels[i]
 		}
-		if i == begin {
-			continue
-		}
-		label, starts := labels[i]
-		if starts || len(article.Parts) == 0 {
-			article.Parts = append(article.Parts, Part{Label: label})
-		}
-		if b.text != "" {
-			last := &article.Parts[len(article.Parts)-1]
-			last.Paragraphs = append(last.Paragraphs, withRepealNote(b))
-		}
-	}
-	kept := article.Parts[:0]
-	for _, part := range article.Parts {
-		if len(part.Paragraphs) > 0 {
-			kept = append(kept, part)
+		if out.Text != "" || len(out.Notes) > 0 || out.Label != "" || out.Signature {
+			document.Blocks = append(document.Blocks, out)
 		}
 	}
-	article.Parts = kept
-	// The portal forgets to flag some repealed articles, but leaves no text in them.
-	if article.Repealed = n.State == repealedState || len(kept) == 0; article.Repealed {
-		article.Notes = nil
-		for _, b := range blocks[begin:end] {
-			article.Notes = append(article.Notes, b.notes...)
-		}
-	}
-	return article, nil
+	return document, nil
 }
 
 var (
@@ -215,16 +160,16 @@ var (
 
 // withRepealNote keeps the reason next to a unit left with only its number:
 // "2. (Часть утратила силу - Федеральный закон …)".
-func withRepealNote(b block) string {
-	if !bareNumber.MatchString(b.text) {
-		return b.text
+func withRepealNote(b Block) string {
+	if !bareNumber.MatchString(b.Text) {
+		return b.Text
 	}
-	for _, note := range slices.Backward(b.notes) {
+	for _, note := range slices.Backward(b.Notes) {
 		if repealNote.MatchString(note) {
-			return b.text + " " + note
+			return b.Text + " " + note
 		}
 	}
-	return b.text
+	return b.Text
 }
 
 var headingPrefix = regexp.MustCompile(`(?i)^статья\s+[\d.\-^]+\s*`)
@@ -257,6 +202,6 @@ func isHistory(note string) bool {
 	return !pending.MatchString(note) && history.MatchString(note)
 }
 
-// Version changes whenever Parse or Chunks produce different output, so that
+// Version changes whenever reading or Chunks produce different output, so that
 // the builder processes unchanged redactions again.
 const Version = 3

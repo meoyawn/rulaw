@@ -14,6 +14,8 @@ type block struct {
 	id        string
 	text      string
 	notes     []string
+	row       bool
+	centered  bool
 	signature bool
 }
 
@@ -23,14 +25,21 @@ func readBlocks(source string) ([]block, error) {
 		return nil, fmt.Errorf("parse text HTML: %w", err)
 	}
 	var blocks []block
+	centered := centeredClasses(source)
 	var walk func(*html.Node)
 	walk = func(n *html.Node) {
 		if n.Type == html.ElementNode {
 			switch n.DataAtom {
-			case atom.Head, atom.Style, atom.Label, atom.Input:
+			case atom.Head, atom.Title, atom.Style, atom.Script, atom.Noscript, atom.Label, atom.Input:
 				return
-			case atom.P:
+			case atom.Pre:
+				var text strings.Builder
+				collectChildren(n, &text, &text, false)
+				blocks = append(blocks, readPreformatted(text.String())...)
+				return
+			case atom.P, atom.Li, atom.H1, atom.H2, atom.H3, atom.H4, atom.H5, atom.H6:
 				b := readBlock(n)
+				b.centered = isCentered(n, centered)
 				if b.id != "" || b.text != "" || len(b.notes) > 0 {
 					blocks = append(blocks, b)
 				}
@@ -77,6 +86,11 @@ func collect(n *html.Node, text, notes *strings.Builder, inNote bool) {
 			return
 		case atom.Img:
 			fmt.Fprintf(out, " [изображение: %s] ", attribute(n, "src"))
+			return
+		case atom.Sup:
+			var inner strings.Builder
+			collectChildren(n, &inner, &inner, false)
+			out.WriteString(superscript(out.String(), inner.String()))
 			return
 		case atom.Span:
 			switch attribute(n, "class") {
@@ -140,7 +154,7 @@ func readTable(table *html.Node) []block {
 			}
 			return
 		}
-		row := block{id: attribute(n, "id")}
+		row := block{id: attribute(n, "id"), row: true}
 		var cells []string
 		column := 0
 		continued := func() {

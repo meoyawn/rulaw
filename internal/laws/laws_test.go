@@ -1,0 +1,413 @@
+package laws_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/meoyawn/rulaw/internal/act"
+	"github.com/meoyawn/rulaw/internal/catalog"
+	"github.com/meoyawn/rulaw/internal/laws"
+	"github.com/meoyawn/rulaw/internal/sources"
+)
+
+const (
+	tax    = "https://bank/tax"
+	noise  = "https://bank/noise"
+	code   = "http://portal/#hash=ab"
+	list   = "https://pravo/laws"
+	change = "https://pravo/98.pdf"
+)
+
+var sourcesList = `## Приложение А. Все кодексы России
+
+- **Семейный кодекс:** [открыть](` + code + `)
+
+## Приложение Д. Кодексы и законы Татарстана
+
+- **Транспортный налог:** [№ 24-ЗРТ от 29.11.2002](` + tax + `) О транспортном налоге
+- **Тишина ночью:** [№ 3-ЗРТ от 12.01.2010](` + noise + `) О соблюдении покоя граждан и тишины в ночное время
+`
+
+// site holds what official sites serve now.
+type site struct {
+	texts     map[string]sources.Text
+	published []sources.Published
+	codes     map[string]string
+	loaded    int
+}
+
+func (s *site) Load(_ context.Context, address, have string) (*sources.Text, error) {
+	text, ok := s.texts[address]
+	if !ok {
+		return nil, errors.New("HTTP 404")
+	}
+	if text.Key == have {
+		return nil, nil
+	}
+	s.loaded++
+	return &text, nil
+}
+
+func (s *site) PublishedSince(_ context.Context, _, since, _ string) (found []sources.Published, _ error) {
+	for _, p := range s.published {
+		if p.Date >= since {
+			found = append(found, p)
+		}
+	}
+	return found, nil
+}
+
+func (s *site) Codes(context.Context) (map[string]string, error) {
+	codes := map[string]string{}
+	for hash, title := range s.codes {
+		codes[hash] = title
+	}
+	return codes, nil
+}
+
+func text(key, date string, paragraphs ...string) sources.Text {
+	var d act.Document
+	for _, p := range paragraphs {
+		d.Blocks = append(d.Blocks, act.Block{Text: p})
+	}
+	d.Blocks = append(d.Blocks, act.Block{Text: strings.Repeat("Прочие положения закона. ", 10)})
+	return sources.Text{Key: key, Date: date, Document: d}
+}
+
+type fixture struct {
+	t     *testing.T
+	site  *site
+	dir   string
+	now   time.Time
+	lists []laws.List
+}
+
+func newFixture(t *testing.T) *fixture {
+	return &fixture{t, &site{
+		texts: map[string]sources.Text{
+			code:  text("1", "2026-12-01", "Брак заключается в ЗАГСе."),
+			tax:   text("1", "2025-11-25", "(В редакции Закона от 25.11.2025 г. № 70-ЗРТ)", "Ставка налога 10 рублей."),
+			noise: text("1", "", "Шуметь ночью нельзя."),
+		},
+		codes: map[string]string{"ab": "Семейный кодекс"},
+	}, t.TempDir(), time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC),
+		[]laws.List{{Address: list, Level: catalog.Tatarstan, Name: "Закон Республики Татарстан", Read: true, ReportNew: true}}}
+}
+
+func (f *fixture) fetch(markdown string) laws.Report {
+	f.t.Helper()
+	entries, err := catalog.Parse(markdown)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	folder := laws.Folder{
+		Dir: f.dir, Source: f.site, Progress: io.Discard, Now: func() time.Time { return f.now },
+		Lists: f.lists,
+	}
+	report, err := folder.Fetch(f.t.Context(), entries, false)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return report
+}
+
+func (f *fixture) file(path string) string {
+	f.t.Helper()
+	content, err := os.ReadFile(filepath.Join(f.dir, path))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return string(content)
+}
+
+func (f *fixture) holds(path string, parts ...string) {
+	f.t.Helper()
+	content := f.file(path)
+	for _, part := range parts {
+		if !strings.Contains(content, part) {
+			f.t.Errorf("%s lacks %q:\n%s", path, part, content)
+		}
+	}
+}
+
+const (
+	taxFile   = "Татарстан/Законы/2002-11-29 № 24-ЗРТ Транспортный налог.md"
+	noiseFile = "Татарстан/Законы/2010-01-12 № 3-ЗРТ Тишина ночью.md"
+	codeFile  = "Россия/Кодексы/Семейный кодекс.md"
+)
+
+func TestNewRedactionReplacesTextAndKeepsOldOneInArchive(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	if report := f.fetch(sourcesList); report.Added != 3 || len(report.Failed)+len(report.New) != 0 {
+		t.Fatalf("first run: %+v", report)
+	}
+	f.holds(codeFile, "Брак заключается", "редакция: 2026-12-01", "источник: "+code)
+	if report := f.fetch(sourcesList); report.Unchanged != 3 || f.site.loaded != 3 {
+		t.Errorf("run without news: %+v, %d texts loaded", report, f.site.loaded)
+	}
+
+	f.now = f.now.AddDate(0, 3, 0)
+	f.site.texts[code] = text("2", "2027-03-01", "Брак заключается онлайн.")
+	report := f.fetch(sourcesList)
+	archived := "Архив/Россия/Кодексы/Семейный кодекс (редакция 2026-12-01).md"
+	if want := []laws.Update{{Path: codeFile, From: "2026-12-01", To: "2027-03-01", Archived: archived}}; !reflect.DeepEqual(report.Updated, want) {
+		t.Errorf("updated %+v, want %+v", report.Updated, want)
+	}
+	f.holds(codeFile, "онлайн", "редакция: 2027-03-01")
+	f.holds(archived, "в ЗАГСе", "редакция: 2026-12-01")
+}
+
+func TestFailuresKeepTheOldText(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.fetch(sourcesList)
+	delete(f.site.texts, tax)
+	f.site.texts[code] = sources.Text{Key: "2", Document: act.Document{Blocks: []act.Block{{Text: strings.Repeat("Технические работы. ", 7)}}}}
+	report := f.fetch(sourcesList)
+	if len(report.Failed) != 2 || !report.Failed[0].Kept || !report.Failed[1].Kept || report.Total != 3 {
+		t.Errorf("got %+v, want the missing and the shrunken text to fail", report)
+	}
+	f.holds(taxFile, "Ставка налога 10 рублей.")
+	f.holds(codeFile, "в ЗАГСе")
+}
+
+func TestRepealedActIsReportedAndMarked(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	if report := f.fetch(sourcesList); len(report.Repealed) != 0 {
+		t.Errorf("acts in force are reported as repealed: %q", report.Repealed)
+	}
+	repealed := text("2", "", "Шуметь ночью нельзя.")
+	repealed.State = "Утратил силу - Закон от 26.12.2027 г. № 37-ЗРТ"
+	f.site.texts[noise] = repealed
+	// The second run finds nothing new, but the act is still not in force.
+	for range 2 {
+		if report := f.fetch(sourcesList); len(report.Repealed) != 1 {
+			t.Fatalf("repealed %q, want one act", report.Repealed)
+		} else {
+			f.holds(report.Repealed[0], "внимание: источник отмечает, что акт больше не действует: "+repealed.State)
+		}
+	}
+}
+
+func TestListedChangesMoveFiles(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.fetch(sourcesList)
+	markdown := strings.Replace(sourcesList, "**Тишина ночью:**", "**Ночной шум:**", 1)
+	markdown = strings.Replace(markdown, "- **Транспортный налог:**", "Удалено: ", 1)
+	report := f.fetch(markdown)
+	if !reflect.DeepEqual(report.Removed, []string{taxFile}) || report.Total != 2 {
+		t.Errorf("got %+v, want %s removed", report, taxFile)
+	}
+	f.holds("Архив/Татарстан/Законы/2002-11-29 № 24-ЗРТ Транспортный налог (редакция 2025-11-25).md", "10 рублей")
+	f.holds("Татарстан/Законы/2010-01-12 № 3-ЗРТ Ночной шум.md", "Шуметь ночью нельзя.", "о чём: Ночной шум")
+	if _, err := os.Stat(filepath.Join(f.dir, noiseFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the file with the old name stays: %v", err)
+	}
+
+	f.site.texts[tax] = text("9", "", "Ставка налога 10 рублей.")
+	f.fetch(sourcesList)
+	f.fetch(markdown)
+	f.holds("Архив/Татарстан/Законы/2002-11-29 № 24-ЗРТ Транспортный налог (без даты, проверено "+f.now.Format(time.DateOnly)+").md", "10 рублей")
+}
+
+func TestAmendmentsThatSourceHasNotApplied(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.site.published = []sources.Published{
+		{Date: "2026-12-25", Number: "98-ЗРТ", Title: "О внесении изменений в отдельные законодательные акты Республики Татарстан", Address: change},
+		{Date: "2026-12-20", Number: "90-ЗРТ", Title: "О семейных фермах", Address: "https://pravo/90.pdf"},
+		{Date: "2026-12-19", Number: "89-ЗРТ", Title: "О переводе земельного участка в другую категорию", Address: "https://pravo/89.pdf"},
+		{Date: "2025-11-26", Number: "70-ЗРТ", Title: "О внесении изменения в статью 5 Закона Республики Татарстан от 29 ноября 2002 года № 24-ЗРТ", Address: "https://pravo/70.pdf"},
+	}
+	f.site.texts[change] = text("x", "",
+		"В соответствии с Законом Республики Татарстан от 12 января 2010 года № 3-ЗРТ решено:",
+		"Внести в статью 5 Закона Республики Татарстан от 29 ноября 2002 года № 24-ЗРТ следующие изменения:")
+	f.site.texts["https://pravo/70.pdf"] = text("y", "", "Внести в Закон Республики Татарстан от 29 ноября 2002 года № 24-ЗРТ изменение.")
+	f.site.codes = map[string]string{"cd": "Цифровой кодекс"} // instead of the family one
+
+	report := f.fetch(sourcesList)
+	amendment := "Татарстан/Свежие поправки/2026-12-25 Закон Республики Татарстан № 98-ЗРТ.md"
+	if !reflect.DeepEqual(report.Outdated, []string{taxFile}) {
+		t.Errorf("outdated %v, want only %s", report.Outdated, taxFile)
+	}
+	if news := strings.Join(report.New, "\n"); len(report.New) != 2 || !strings.Contains(news, "О семейных фермах") || !strings.Contains(news, "Цифровой кодекс") {
+		t.Errorf("new acts: %q", news)
+	}
+	if !reflect.DeepEqual(report.Unlisted, []string{"Россия/Кодексы/Семейный кодекс"}) {
+		t.Errorf("unlisted codes: %v", report.Unlisted)
+	}
+	f.holds(taxFile, "внимание: есть более поздний акт, которого нет в этом тексте: "+amendment)
+	f.holds(amendment, "меняет: "+taxFile, "следующие изменения")
+	f.holds("СОДЕРЖАНИЕ.md", "Транспортный налог", "Внимание", amendment)
+
+	f.site.texts[tax] = text("2", "2026-12-25", "(В редакции законов от 25.11.2025 г. № 70-ЗРТ; от 25.12.2026 г. № 98-ЗРТ)", "Ставка налога 12 рублей.")
+	if report = f.fetch(sourcesList); len(report.Outdated) != 0 {
+		t.Errorf("the text has the amendment, but is still outdated: %v", report.Outdated)
+	}
+	if content := f.file(taxFile); strings.Contains(content, "внимание:") {
+		t.Errorf("the warning stays:\n%s", content)
+	}
+	if _, err := os.Stat(filepath.Join(f.dir, amendment)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the applied amendment stays: %v", err)
+	}
+}
+
+// Two laws of 2004 and 2017 are both called "Об Общественной палате": only the
+// number in the text of the amendment tells which one it changes.
+func TestAmendmentNamesTheActByNumber(t *testing.T) {
+	t.Parallel()
+	const old, current = "https://bank/?nd=1", "https://bank/?nd=2"
+	const list = `# Источники
+## Приложение Д. Кодексы и законы Татарстана
+- **Общественная палата, прежний закон:** [№ 103-ЗРТ от 14.10.2005](` + old + `) Об общественной палате Республики Татарстан
+- **Общественная палата:** [№ 24-ЗРТ от 27.04.2017](` + current + `) Об Общественной палате Республики Татарстан
+`
+	for name, test := range map[string]struct {
+		change  string
+		scanned bool
+		want    int
+	}{
+		"numbered text":  {change: "Внести в Закон Республики Татарстан от 27 апреля 2017 года № 24\u2011ЗРТ «Об Общественной палате» следующие изменения:", want: 1},
+		"no number":      {change: "Внести в Закон Республики Татарстан «Об Общественной палате» следующие изменения:", want: 2},
+		"misread number": {change: "Внести в Закон Республики Татарстан от 27 апреля 2017 года № 21-ЗРТ следующие изменения:", scanned: true, want: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			f.site.texts[old] = text("1", "", "Прежний закон.")
+			f.site.texts[current] = text("2", "", "Действующий закон.")
+			f.site.published = []sources.Published{{Date: "2025-12-26", Number: "49-ЗРТ", Title: "О внесении изменений в Закон Республики Татарстан «Об Общественной палате Республики Татарстан»", Address: change}}
+			amendment := text("x", "", test.change)
+			amendment.Scanned = test.scanned
+			f.site.texts[change] = amendment
+			report := f.fetch(list)
+			if len(report.Outdated) != test.want || !strings.Contains(strings.Join(report.Outdated, "\n"), "№ 24-ЗРТ") {
+				t.Errorf("outdated %q, want %d", report.Outdated, test.want)
+			}
+		})
+	}
+}
+
+func TestCabinetCannotChangeALaw(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.lists = nil
+	for _, l := range laws.Lists {
+		if l.Name == "Кабинет Министров" {
+			f.lists = append(f.lists, l)
+		}
+	}
+	const rules = "https://bank/rules"
+	f.site.texts[rules] = text("1", "", "Порядок для кафе.")
+	f.site.published = []sources.Published{{Date: "2026-12-20", Number: "7", Address: change,
+		Title: "О внесении изменений в постановление от 05.02.2011 № 81 «О порядке работы кафе» и о мерах по Закону от 12.01.2010 № 3-ЗРТ «О соблюдении покоя граждан и тишины в ночное время»"}}
+	f.site.texts[change] = text("x", "", "Внести в постановление от 05.02.2011 № 81 изменения: по Закону от 12.01.2010 № 3-ЗРТ шуметь нельзя.")
+	report := f.fetch(sourcesList + "- **Кафе ночью:** [Кабмин РТ № 81 от 05.02.2011](" + rules + ") О порядке работы кафе\n")
+	if len(report.Outdated) != 1 || !strings.Contains(report.Outdated[0], "№ 81 Кафе ночью") {
+		t.Errorf("outdated %q, want only the resolution", report.Outdated)
+	}
+}
+
+// The federal portal adds a redaction weeks after the Government has published
+// an amendment, for example the traffic rules that apply from the next spring.
+func TestGovernmentAmendmentBeforeThePortalAppliesIt(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.lists = nil
+	for _, l := range laws.Lists {
+		if l.Level == catalog.Russia {
+			f.lists = append(f.lists, l)
+		}
+	}
+	const traffic = "http://portal/#hash=cd"
+	f.site.texts[traffic] = text("1", "2026-07-07", "(В редакции постановления от 07.07.2026 № 900)", "Пешеходы идут по тротуару.")
+	f.site.published = []sources.Published{
+		{Date: "2026-11-30", Number: "1622", Title: "О внесении изменений в постановление Совета Министров - Правительства Российской Федерации от 23 октября 1993 г. № 1090", Address: change},
+		{Date: "2026-07-08", Number: "900", Title: "О внесении изменений в постановление Совета Министров - Правительства Российской Федерации от 23 октября 1993 г. № 1090", Address: "https://pravo/900.pdf"},
+	}
+	f.site.texts[change] = text("x", "", "Пункт 1 изложить в новой редакции.")
+	report := f.fetch(sourcesList + `
+## Приложение Б. Россия, постановления
+
+- **Правила дорожного движения:** [Постановление Правительства № 1090 от 23.10.1993](` + traffic + `) О Правилах дорожного движения
+`)
+	if len(report.Outdated) != 1 || !strings.Contains(report.Outdated[0], "№ 1090 Правила дорожного движения") {
+		t.Fatalf("outdated %q, want only the traffic rules", report.Outdated)
+	}
+	f.holds(report.Outdated[0], "2026-11-30 Правительство РФ № 1622")
+}
+
+func TestRedactionDateFromTheText(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		source     string
+		paragraphs []string
+		want       string
+	}{
+		"dates in the next paragraph": {paragraphs: []string{"С изменениями и дополнениями от:", "22 марта, 22 ноября 2007 г., 17 декабря 2025 г.", "Правила от 1 июля 2026 года"}, want: "редакция: 2025-12-17"},
+		"rules of the future":         {paragraphs: []string{"(в редакции закона от 25.11.2025, пункт 3 действует с 01.01.2028)"}, want: "редакция: 2025-11-25"},
+		"unknown date of the source":  {source: "3000-01-01", paragraphs: []string{"(в редакции закона от 25.11.2025)"}, want: "редакция: 2025-11-25"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFixture(t)
+			f.site.texts[tax] = text("9", test.source, append(test.paragraphs, "Ставка налога 10 рублей.")...)
+			f.fetch(sourcesList)
+			f.holds(taxFile, test.want+"\n")
+		})
+	}
+}
+
+func TestAmendmentsPublishedSeparatelyFollowTheText(t *testing.T) {
+	t.Parallel()
+	const rules, applied, second, third = "https://kzn/rules.rtf", "https://kzn/1.pdf", "https://kzn/2.pdf", "https://kzn/3.pdf"
+	const file = "Казань/Городская Дума/2006-10-18 № 4-12 Благоустройство.md"
+	entry := func(changes string) string {
+		return "**Казань**\n- **Благоустройство:** [Дума № 4-12 от 18.10.2006](" + rules + ") Правила\n  - Правки: [№ 1-1 от 01.03.2024](" + applied + ")" + changes
+	}
+	list := entry(", [№ 3-3 от 03.03.2026](" + third + "), [№ 2-2 от 02.02.2025](" + second + ")")
+	f := newFixture(t)
+	f.site.texts[rules] = text("r", "", "(в редакции решения от 01.03.2024 № 1-1)", "1. Заборы запрещены.")
+	scan := text("2", "", "Пункт 1 дополнить словами «кроме детских площадок».")
+	scan.Scanned = true
+	f.site.texts[second] = scan
+
+	report := f.fetch(list)
+	if len(report.Failed) != 1 || !report.Failed[0].Kept || report.Total != 1 {
+		t.Fatalf("one amendment cannot be read: %+v", report)
+	}
+	f.holds(file, "Заборы запрещены", "## Правка от 02.02.2025 № 2-2", "кроме детских", "по порядку: № 2-2 от 02.02.2025 (распознана со скана)\n", "ещё не внёс в текст правки: № 3-3 от 03.03.2026")
+	change := text("3", "", "Пункт 1 исключить. С изменениями и дополнениями от: 1 ноября 2026 г.")
+	change.Tables = true
+	f.site.texts[third] = change
+	if report = f.fetch(list); len(report.Failed) != 0 {
+		t.Errorf("the next run must try again: %+v", report)
+	}
+	content := f.file(file)
+	f.holds(file, "редакция: 2024-03-01\n", "таблицы восстановлены из PDF")
+	if a, b := strings.Index(content, "№ 2-2\n"), strings.Index(content, "№ 3-3\n"); a < 0 || b < a || strings.Contains(content, "## Правка от 01.03.2024") {
+		t.Errorf("want the two missing amendments in order:\n%s", content)
+	}
+	loaded := f.site.loaded
+	if report = f.fetch(list); report.Unchanged != 1 || f.site.loaded != loaded {
+		t.Errorf("run without news: %+v, %d texts loaded", report, f.site.loaded-loaded)
+	}
+	f.fetch(strings.Replace(list, ") Правила", ") Правила, текст с правками от 02.02.2025", 1))
+	f.holds(file, "редакция: 2025-02-02\n", "## Правка от 03.03.2026 № 3-3")
+	if strings.Contains(f.file(file), "## Правка от 02.02.2025") {
+		t.Errorf("the list says that the text has this amendment:\n%s", f.file(file))
+	}
+	if f.fetch(entry("")); strings.Contains(f.file(file), "№ 2-2") {
+		t.Errorf("an amendment that left the list stays:\n%s", f.file(file))
+	}
+}
