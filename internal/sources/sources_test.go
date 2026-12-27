@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/text/encoding/charmap"
 
@@ -46,7 +47,8 @@ func client(t *testing.T, pages map[string]string) *sources.Client {
 	}))
 	t.Cleanup(server.Close)
 	c := &web.Client{HTTP: &http.Client{Transport: redirect{strings.TrimPrefix(server.URL, "http://")}}}
-	return &sources.Client{Web: c, Portal: &pravo.Client{Web: c, BaseURL: pravo.DefaultBaseURL}}
+	today := func() time.Time { return time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) }
+	return &sources.Client{Web: c, Portal: &pravo.Client{Web: c, BaseURL: pravo.DefaultBaseURL}, Now: today}
 }
 
 func windows1251(t *testing.T, page string) string {

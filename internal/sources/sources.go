@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"golang.org/x/text/encoding/charmap"
@@ -44,6 +45,7 @@ type Text struct {
 type Client struct {
 	Web    *web.Client
 	Portal *pravo.Client
+	Now    func() time.Time
 }
 
 // Load returns the act at an address, or nil when its key is still have.

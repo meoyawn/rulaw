@@ -14,11 +14,14 @@ import (
 type Client struct {
 	HTTP       *http.Client
 	RetryDelay time.Duration // before the second attempt; doubles afterwards
+	Slow       bool          // pages take long to prepare, so no attempt is short
 }
 
 // patience is how long each attempt waits for the first byte. The portal of
 // acts silently drops up to half of requests and answers the rest at once.
 var patience = []time.Duration{2 * time.Second, 3 * time.Second, 4 * time.Second, 6 * time.Second, 10 * time.Second, 30 * time.Second, time.Minute, time.Minute}
+
+const slowPage = 30 * time.Second
 
 const longestDelay = 10 * time.Second
 
@@ -34,6 +37,9 @@ func (c *Client) Get(ctx context.Context, address string, valid func([]byte) err
 			case <-time.After(delay):
 			}
 			delay = min(2*delay, longestDelay)
+		}
+		if c.Slow {
+			wait = max(wait, slowPage)
 		}
 		body, final, err := c.once(ctx, address, wait)
 		if err == nil && valid != nil {

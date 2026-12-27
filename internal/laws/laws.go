@@ -62,6 +62,7 @@ type Manifest struct {
 const (
 	manifestFile = "manifest.json"
 	contentsFile = "СОДЕРЖАНИЕ.md"
+	contentsDir  = "Содержание"
 	// Archive holds previous redactions under the same paths.
 	Archive   = "Архив"
 	extension = ".md"

@@ -181,7 +181,7 @@ func newFixture(t *testing.T) *fixture {
 
 func (f *fixture) fetch(force bool) laws.Report {
 	f.t.Helper()
-	list := "## Приложение А. Все кодексы России\n\n"
+	list := "## Россия\n\n### Кодексы\n\n"
 	for _, d := range seed.Documents {
 		list += "- **" + d.Name + ":** [открыть](http://actual.pravo.gov.ru/content/content.html#hash=" + d.Hash + "&ttl=1)\n"
 	}
@@ -189,7 +189,7 @@ func (f *fixture) fetch(force bool) laws.Report {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	report, err := f.texts.Fetch(f.t.Context(), entries, force)
+	report, err := f.texts.Fetch(f.t.Context(), entries.Acts, force)
 	if err != nil {
 		f.t.Fatal(err)
 	}

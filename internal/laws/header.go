@@ -3,6 +3,7 @@ package laws
 import (
 	"cmp"
 	"fmt"
+	"os"
 	"path"
 	"regexp"
 	"slices"
@@ -125,7 +126,8 @@ func dates(text string) (all []string) {
 	return all
 }
 
-// writeContents lists the folder for people.
+// writeContents lists the folder for people: one page of a few thousand acts
+// is too long to read, so every folder has its own.
 func (f *Folder) writeContents(m Manifest) error {
 	acts := make([]Act, 0, len(m.Acts))
 	for _, a := range m.Acts {
@@ -135,23 +137,51 @@ func (f *Folder) writeContents(m Manifest) error {
 	slices.SortFunc(acts, func(a, b Act) int {
 		return cmp.Or(cmp.Compare(rank[a.Level], rank[b.Level]), cmp.Compare(path.Dir(a.Path), path.Dir(b.Path)), cmp.Compare(a.Path, b.Path))
 	})
-	var out strings.Builder
-	fmt.Fprintf(&out, "# Тексты законов\n\nПроверено по источникам: %s. Всего актов: %d. Файл создаёт `rulaw-build fetch`, правки в нём пропадут.\n", m.CheckedAt[:10], len(acts))
-	folder := ""
-	for _, a := range acts {
-		if dir := path.Dir(a.Path); dir != folder {
-			folder = dir
-			fmt.Fprintf(&out, "\n## %s\n\n", strings.ReplaceAll(folder, "/", ": "))
+	if err := os.RemoveAll(f.file(contentsDir)); err != nil {
+		return err
+	}
+	checked := fmt.Sprintf("Проверено по источникам: %s. Файл создаёт `rulaw-build fetch`, правки в нём пропадут.\n", m.CheckedAt[:10])
+	var out, outdated strings.Builder
+	fmt.Fprintf(&out, "# Тексты законов\n\n%s\nВсего документов: %d.\n", checked, len(acts))
+	level := ""
+	for len(acts) > 0 {
+		folder := path.Dir(acts[0].Path)
+		count := slices.IndexFunc(acts, func(a Act) bool { return path.Dir(a.Path) != folder })
+		if count < 0 {
+			count = len(acts)
 		}
-		name := strings.TrimSuffix(path.Base(a.Path), extension)
-		fmt.Fprintf(&out, "- [%s](<%s>)", name, a.Path)
-		if a.Date != "" {
-			fmt.Fprintf(&out, ", редакция %s", a.Date)
+		if acts[0].Level != level {
+			level = acts[0].Level
+			fmt.Fprintf(&out, "\n## %s\n\n", level)
 		}
-		for _, warning := range warnings(a) {
-			fmt.Fprintf(&out, ". **Внимание:** %s", warning)
+		name := strings.ReplaceAll(folder, "/", ", ")
+		page := path.Join(contentsDir, name+extension)
+		fmt.Fprintf(&out, "- [%s](<%s>): %d\n", cmp.Or(strings.TrimPrefix(strings.TrimPrefix(folder, level), "/"), "Основной закон"), page, count)
+		var list strings.Builder
+		fmt.Fprintf(&list, "# %s\n\n%s\n", name, checked)
+		for _, a := range acts[:count] {
+			line := func(to *strings.Builder, base string) {
+				fmt.Fprintf(to, "- [%s](<%s%s>)", strings.TrimSuffix(path.Base(a.Path), extension), base, a.Path)
+				if a.Date != "" {
+					fmt.Fprintf(to, ", редакция %s", a.Date)
+				}
+				for _, warning := range warnings(a) {
+					fmt.Fprintf(to, ". **Внимание:** %s", warning)
+				}
+				to.WriteString("\n")
+			}
+			line(&list, "../")
+			if len(a.Amendment) > 0 || a.State != "" {
+				line(&outdated, "")
+			}
 		}
-		out.WriteString("\n")
+		if err := f.write(page, list.String()); err != nil {
+			return err
+		}
+		acts = acts[count:]
+	}
+	if outdated.Len() > 0 {
+		out.WriteString("\n## Отставшие тексты\n\n" + outdated.String())
 	}
 	return f.write(contentsFile, out.String())
 }

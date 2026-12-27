@@ -25,11 +25,15 @@ const (
 	change = "https://pravo/98.pdf"
 )
 
-var sourcesList = `## Приложение А. Все кодексы России
+var sourcesList = `## Россия
+
+### Кодексы
 
 - **Семейный кодекс:** [открыть](` + code + `)
 
-## Приложение Д. Кодексы и законы Татарстана
+## Татарстан
+
+### Законы
 
 - **Транспортный налог:** [№ 24-ЗРТ от 29.11.2002](` + tax + `) О транспортном налоге
 - **Тишина ночью:** [№ 3-ЗРТ от 12.01.2010](` + noise + `) О соблюдении покоя граждан и тишины в ночное время
@@ -111,7 +115,7 @@ func (f *fixture) fetch(markdown string) laws.Report {
 		Dir: f.dir, Source: f.site, Progress: io.Discard, Now: func() time.Time { return f.now },
 		Lists: f.lists,
 	}
-	report, err := folder.Fetch(f.t.Context(), entries, false)
+	report, err := folder.Fetch(f.t.Context(), entries.Acts, false)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -268,7 +272,9 @@ func TestAmendmentNamesTheActByNumber(t *testing.T) {
 	t.Parallel()
 	const old, current = "https://bank/?nd=1", "https://bank/?nd=2"
 	const list = `# Источники
-## Приложение Д. Кодексы и законы Татарстана
+## Татарстан
+
+### Законы
 - **Общественная палата, прежний закон:** [№ 103-ЗРТ от 14.10.2005](` + old + `) Об общественной палате Республики Татарстан
 - **Общественная палата:** [№ 24-ЗРТ от 27.04.2017](` + current + `) Об Общественной палате Республики Татарстан
 `
@@ -312,7 +318,7 @@ func TestCabinetCannotChangeALaw(t *testing.T) {
 	f.site.published = []sources.Published{{Date: "2026-12-20", Number: "7", Address: change,
 		Title: "О внесении изменений в постановление от 05.02.2011 № 81 «О порядке работы кафе» и о мерах по Закону от 12.01.2010 № 3-ЗРТ «О соблюдении покоя граждан и тишины в ночное время»"}}
 	f.site.texts[change] = text("x", "", "Внести в постановление от 05.02.2011 № 81 изменения: по Закону от 12.01.2010 № 3-ЗРТ шуметь нельзя.")
-	report := f.fetch(sourcesList + "- **Кафе ночью:** [Кабмин РТ № 81 от 05.02.2011](" + rules + ") О порядке работы кафе\n")
+	report := f.fetch(sourcesList + "\n### Постановления и указы\n\n- **Кафе ночью:** [Кабмин РТ № 81 от 05.02.2011](" + rules + ") О порядке работы кафе\n")
 	if len(report.Outdated) != 1 || !strings.Contains(report.Outdated[0], "№ 81 Кафе ночью") {
 		t.Errorf("outdated %q, want only the resolution", report.Outdated)
 	}
@@ -337,7 +343,9 @@ func TestGovernmentAmendmentBeforeThePortalAppliesIt(t *testing.T) {
 	}
 	f.site.texts[change] = text("x", "", "Пункт 1 изложить в новой редакции.")
 	report := f.fetch(sourcesList + `
-## Приложение Б. Россия, постановления
+## Россия
+
+### Постановления Правительства
 
 - **Правила дорожного движения:** [Постановление Правительства № 1090 от 23.10.1993](` + traffic + `) О Правилах дорожного движения
 `)
@@ -373,7 +381,7 @@ func TestAmendmentsPublishedSeparatelyFollowTheText(t *testing.T) {
 	const rules, applied, second, third = "https://kzn/rules.rtf", "https://kzn/1.pdf", "https://kzn/2.pdf", "https://kzn/3.pdf"
 	const file = "Казань/Городская Дума/2006-10-18 № 4-12 Благоустройство.md"
 	entry := func(changes string) string {
-		return "**Казань**\n- **Благоустройство:** [Дума № 4-12 от 18.10.2006](" + rules + ") Правила\n  - Правки: [№ 1-1 от 01.03.2024](" + applied + ")" + changes
+		return "## Казань\n### Городская Дума\n- **Благоустройство:** [Дума № 4-12 от 18.10.2006](" + rules + ") Правила\n  - Правки: [№ 1-1 от 01.03.2024](" + applied + ")" + changes
 	}
 	list := entry(", [№ 3-3 от 03.03.2026](" + third + "), [№ 2-2 от 02.02.2025](" + second + ")")
 	f := newFixture(t)

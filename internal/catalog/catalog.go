@@ -1,10 +1,16 @@
 // Package catalog reads the list of legal acts from SOURCES.md.
 //
-// Every line "- **topic:** [number and date](address) title" is one act. When
-// a line has several addresses, all of them hold the same act and the freshest
-// text wins. The next line "  - Правки: [№ 6-12 от 18.12.2026](address), …"
-// lists amendments that were published on their own. Tables, prose and lines
-// in italics are for people and are skipped.
+// The list mirrors the folder of texts: a heading "## Казань" is a level of
+// law, "### Городская Дума" below it is a folder. Every line
+// "- **topic:** [number and date](address) title" is one act. When a line has
+// several addresses, all of them hold the same act and the freshest text wins.
+// The next line "  - Правки: [№ 6-12 от 18.12.2026](address), …" lists
+// amendments that were published on their own.
+//
+// A line "- **Подряд:** [name](address)" stands for every act of a kind: the
+// program takes them from the list at the address, except the acts that have
+// lines of their own. Lines in italics name acts that are not kept, so such a
+// list does not bring them back. Tables, prose and years are for people.
 package catalog
 
 import (
@@ -16,6 +22,20 @@ import (
 	"slices"
 	"strings"
 )
+
+// List is what the folder of texts must hold.
+type List struct {
+	Acts    []Entry
+	Kinds   []Kind
+	skipped map[string]bool // acts in italics
+}
+
+// Kind is a place in the folder for every act of an official list.
+type Kind struct {
+	Level   string
+	Folder  string
+	Address string
+}
 
 // Entry is one act to keep.
 type Entry struct {
@@ -47,45 +67,49 @@ const (
 
 var (
 	heading = regexp.MustCompile(`^(#{2,3}) (.+)$`)
-	group   = regexp.MustCompile(`^\*\*(.+)\*\*$`)
 	item    = regexp.MustCompile(`^- \*\*(.+?):\*\* (.*)$`)
+	skipped = regexp.MustCompile(`^- \*[^*]`)
 	changes = regexp.MustCompile(`^\s+- Правки: (.*)$`)
 	link    = regexp.MustCompile(`\[([^\]]*)\]\((https?://[^)\s]+)\)`)
-	year    = regexp.MustCompile(`^\d{4}$`)
 	fullDay = regexp.MustCompile(`(\d{2})\.(\d{2})\.(\d{4})`)
-	day     = regexp.MustCompile(`(\d{2})\.(\d{2})$`)
 	number  = regexp.MustCompile(`(?:№\s*([^\s,\]]+)|(\d+-Ф(?:К)?З))`)
 )
 
-// Parse lists acts in the order of the document. An act met twice keeps the
-// place and wording of the appendix, which is more complete than a topic.
-func Parse(markdown string) ([]Entry, error) {
-	var entries []Entry
-	byAddress := map[string]int{}
-	paths := map[string]string{}
-	section, subsection, inYear := "", "", ""
+const wholeKind = "Подряд"
+
+// Parse lists acts in the order of the document.
+func Parse(markdown string) (List, error) {
+	list := List{skipped: map[string]bool{}}
+	lines := map[string]int{} // where an address or a file was met first
+	level, folder := "", ""
 	last := -1 // the entry that a line of amendments belongs to
 	for n, line := range strings.Split(markdown, "\n") {
 		if match := heading.FindStringSubmatch(line); match != nil {
-			section, subsection, inYear = match[2], "", ""
-			continue
-		}
-		if match := group.FindStringSubmatch(line); match != nil {
-			subsection = match[1]
-			if inYear = ""; year.MatchString(subsection) {
-				inYear = subsection
+			if match[1] == "###" {
+				folder = match[2]
+			} else {
+				level, folder = match[2], ""
 			}
 			continue
 		}
 		if match := changes.FindStringSubmatch(line); match != nil {
 			if last < 0 {
-				return nil, fmt.Errorf("line %d: amendments without an act above them", n+1)
+				return List{}, fmt.Errorf("line %d: amendments without an act above them", n+1)
 			}
-			list, err := parseChanges(match[1])
+			all, err := parseChanges(match[1])
 			if err != nil {
-				return nil, fmt.Errorf("line %d: %w", n+1, err)
+				return List{}, fmt.Errorf("line %d: %w", n+1, err)
 			}
-			entries[last].Changes = list
+			list.Acts[last].Changes = all
+			continue
+		}
+		if skipped.MatchString(line) {
+			for _, l := range link.FindAllStringSubmatch(line, -1) {
+				list.skipped[key(l[2])] = true
+				if num, signed := parseLabel(l[1]); num != "" && signed != "" {
+					list.skipped[signature(num, signed)] = true
+				}
+			}
 			continue
 		}
 		match := item.FindStringSubmatch(line)
@@ -96,46 +120,38 @@ func Parse(markdown string) ([]Entry, error) {
 		if len(links) == 0 {
 			continue
 		}
-		appendix := strings.HasPrefix(section, "Приложение")
-		entry := Entry{Topic: match[1], Title: strings.Trim(link.ReplaceAllString(match[2], ""), " ,.;")}
+		if level != Russia && level != Tatarstan && level != Kazan {
+			return List{}, fmt.Errorf("line %d: %q is under the heading %q, want %q, %q or %q", n+1, match[1], level, Russia, Tatarstan, Kazan)
+		}
+		if match[1] == wholeKind {
+			if folder == "" {
+				return List{}, fmt.Errorf("line %d: a list of acts needs a heading \"### folder\" above it", n+1)
+			}
+			list.Kinds = append(list.Kinds, Kind{Level: level, Folder: folder, Address: links[0][2]})
+			continue
+		}
+		entry := Entry{Topic: match[1], Title: strings.Trim(link.ReplaceAllString(match[2], ""), " ,.;"), Level: level}
 		if label := links[0][1]; label != "открыть" {
 			entry.Label = label
-			if day.MatchString(label) && !fullDay.MatchString(label) && inYear != "" {
-				entry.Label += "." + inYear
-			}
 		}
 		entry.Number, entry.Signed = parseLabel(entry.Label)
 		for _, l := range links {
 			entry.Addresses = append(entry.Addresses, l[2])
 		}
-		if entry.Level = level(section, subsection); entry.Level == "" {
-			return nil, fmt.Errorf("line %d: cannot tell the level of %q from section %q, %q", n+1, entry.Topic, section, subsection)
-		}
-		entry.Path = path.Join(entry.Level, folder(entry, section), fileName(entry))
-
-		if i, known := byAddress[key(entry.Addresses[0])]; known {
-			if appendix {
-				delete(paths, entries[i].Path)
-				entries[i] = entry
-				paths[entry.Path] = entry.Addresses[0]
+		entry.Path = path.Join(level, folder, fileName(entry))
+		for _, id := range []string{key(entry.Addresses[0]), entry.Path} {
+			if first, met := lines[id]; met {
+				return List{}, fmt.Errorf("line %d: %q is already listed on line %d", n+1, entry.Path, first)
 			}
-			last = i
-			continue
+			lines[id] = n + 1
 		}
-		if other, taken := paths[entry.Path]; taken {
-			return nil, fmt.Errorf("line %d: %s and %s would both be saved as %s", n+1, other, entry.Addresses[0], entry.Path)
-		}
-		paths[entry.Path] = entry.Addresses[0]
-		for _, address := range entry.Addresses {
-			byAddress[key(address)] = len(entries)
-		}
-		last = len(entries)
-		entries = append(entries, entry)
+		last = len(list.Acts)
+		list.Acts = append(list.Acts, entry)
 	}
-	if len(entries) == 0 {
-		return nil, fmt.Errorf("no acts in %d bytes: want lines like \"- **topic:** [number](address) title\"", len(markdown))
+	if len(list.Acts) == 0 {
+		return List{}, fmt.Errorf("no acts in %d bytes: want lines like \"- **topic:** [number](address) title\"", len(markdown))
 	}
-	return entries, nil
+	return list, nil
 }
 
 func parseLabel(label string) (num, signed string) {
@@ -159,47 +175,6 @@ func parseChanges(list string) ([]Change, error) {
 	}
 	slices.SortStableFunc(all, func(a, b Change) int { return cmp.Compare(a.Signed, b.Signed) })
 	return all, nil
-}
-
-func level(section, subsection string) string {
-	switch {
-	case strings.Contains(section, "Татарстан"), strings.HasPrefix(subsection, "Татарстан"):
-		return Tatarstan
-	case strings.Contains(section, "Казан"), strings.HasPrefix(subsection, "Казань"):
-		return Kazan
-	case strings.HasPrefix(section, "Приложение"), subsection == "Россия", subsection == "Верховный Суд":
-		return Russia
-	}
-	return ""
-}
-
-func folder(e Entry, section string) string {
-	text := e.Label + " " + e.Topic + " " + e.Title
-	switch {
-	case e.Level == Russia && strings.Contains(e.Topic, "Конституция"):
-		return ""
-	case strings.Contains(e.Addresses[0], "vsrf.ru"):
-		return "Пленум Верховного Суда"
-	case strings.Contains(section, "кодексы России"), e.Level == Russia && strings.Contains(e.Topic, " кодекс") && e.Label == "":
-		return "Кодексы"
-	case strings.Contains(e.Label, "ФКЗ"):
-		return "Конституционные законы"
-	case strings.HasPrefix(e.Label, "Постановление Правительства"):
-		return "Постановления Правительства"
-	case e.Level == Russia && (strings.Contains(e.Label, "ФЗ") || strings.HasPrefix(e.Label, "№")):
-		return "Федеральные законы"
-	case e.Level == Russia:
-		return "Акты ведомств"
-	case e.Level == Tatarstan && regexp.MustCompile(`(?i)конституция|кодекс республики`).MatchString(text):
-		return "Конституция и кодексы"
-	case e.Level == Tatarstan && (strings.Contains(e.Label, "ЗРТ") || strings.HasPrefix(e.Label, "№")):
-		return "Законы"
-	case e.Level == Tatarstan:
-		return "Постановления и указы"
-	case regexp.MustCompile(`(?i)исполком|мэр`).MatchString(e.Label):
-		return "Исполком и Мэр"
-	}
-	return "Городская Дума"
 }
 
 // fileName starts with the date, so that a folder lists acts by age.
@@ -228,6 +203,11 @@ func key(address string) string {
 		return u.Host + u.Path + "#" + u.Fragment // an issue holds many acts
 	}
 	return address
+}
+
+// signature finds an act that two sources keep at different addresses.
+func signature(number, signed string) string {
+	return signed + " № " + strings.ToLower(number)
 }
 
 // Sorted orders entries by level and path for the contents page.

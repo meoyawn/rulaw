@@ -9,10 +9,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sync/errgroup"
 
 	"github.com/meoyawn/rulaw/internal/builder"
 	"github.com/meoyawn/rulaw/internal/catalog"
@@ -36,7 +40,9 @@ Usage:
 fetch
   Step 1, network only. Reads the list of acts from SOURCES.md, asks every
   official source for the text in force and writes changed texts to laws/ as
-  Markdown. The replaced redaction moves to laws/Архив. Then compares regional
+  Markdown. The replaced redaction moves to laws/Архив. A line "Подряд" in
+  SOURCES.md stands for every lasting act of an official list, so new acts
+  appear and repealed ones move to the archive on their own. Then compares regional
   texts with the official lists of new acts: amendments that a source has not
   applied yet are saved to "Свежие поправки", and the outdated texts get a
   warning in their header.
@@ -156,20 +162,59 @@ func fetch(ctx context.Context, project string, force bool, stderr io.Writer) (l
 	if err != nil {
 		return laws.Report{}, err
 	}
-	entries, err := catalog.Parse(string(list))
+	acts, err := catalog.Parse(string(list))
 	if err != nil {
 		return laws.Report{}, fmt.Errorf("%s: %w", home.Sources(project), err)
 	}
 	client := &web.Client{HTTP: &http.Client{Timeout: 10 * time.Minute}, RetryDelay: 200 * time.Millisecond}
-	folder := &laws.Folder{
-		Dir: home.Laws(project),
-		Source: &sources.Client{
-			Web:    client,
-			Portal: &pravo.Client{Web: client, BaseURL: pravo.DefaultBaseURL, CodesPage: pravo.DefaultCodesPage},
-		},
-		Lists: laws.Lists, Progress: stderr, Now: time.Now,
+	source := &sources.Client{
+		Web:    client,
+		Portal: &pravo.Client{Web: client, BaseURL: pravo.DefaultBaseURL, CodesPage: pravo.DefaultCodesPage},
+		Now:    time.Now,
 	}
-	return folder.Fetch(ctx, entries, force)
+	listed, err := officialLists(ctx, source, acts.Kinds, stderr)
+	if err != nil { // acts of a list that is not known must not go to the archive
+		return laws.Report{}, fmt.Errorf("%w, nothing is changed", err)
+	}
+	for i, kind := range acts.Kinds {
+		if err := acts.Expand(kind, listed[i]); err != nil {
+			return laws.Report{}, err
+		}
+	}
+	folder := &laws.Folder{Dir: home.Laws(project), Source: source, Lists: laws.Lists, Progress: stderr, Now: time.Now}
+	return folder.Fetch(ctx, acts.Acts, force)
+}
+
+// officialLists reads the lists of different sites at once and those of one
+// site in turn: each of them takes the site minutes.
+func officialLists(ctx context.Context, source *sources.Client, kinds []catalog.Kind, stderr io.Writer) ([][]catalog.Listed, error) {
+	bySite := map[string][]int{}
+	for i, kind := range kinds {
+		u, err := url.Parse(kind.Address)
+		if err != nil {
+			return nil, fmt.Errorf("address of %s: %w", kind.Folder, err)
+		}
+		bySite[u.Host] = append(bySite[u.Host], i)
+	}
+	lists := make([][]catalog.Listed, len(kinds))
+	var progress sync.Mutex
+	sites, ctx := errgroup.WithContext(ctx)
+	for _, site := range bySite {
+		sites.Go(func() error {
+			for _, i := range site {
+				listed, err := source.Listed(ctx, kinds[i].Address)
+				if err != nil {
+					return fmt.Errorf("%s: %w", kinds[i].Folder, err)
+				}
+				lists[i] = listed
+				progress.Lock()
+				_, _ = fmt.Fprintf(stderr, "%s: %d acts in the official list\n", kinds[i].Folder, len(listed))
+				progress.Unlock()
+			}
+			return nil
+		})
+	}
+	return lists, sites.Wait()
 }
 
 func print(stdout io.Writer, report any) error {
