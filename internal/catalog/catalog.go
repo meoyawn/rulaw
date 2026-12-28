@@ -48,6 +48,7 @@ type Entry struct {
 	Path      string   // file inside the laws folder, without extension
 	Addresses []string // the first one is the main source
 	Changes   []Change // published amendments, the oldest first
+	Official  bool     // comes from an official list and has no line of its own
 }
 
 // Change is an amendment that the text of an act may lack.

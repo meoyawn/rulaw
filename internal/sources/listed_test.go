@@ -42,6 +42,7 @@ func TestOfficialListKeepsRules(t *testing.T) {
 		{"2024-01-23", unchanged, "О мерах социальной поддержки многодетных семей", true},
 		{"2026-09-17", unchanged, "О переносе выходных дней в 2027 году", true},
 		{"2022-08-29", unchanged, "О переносе выходных дней в 2022 году", false},
+		{"2021-04-30", amended, "ОБ ОРГАНИЗАЦИИ ОТДЫХА ДЕТЕЙ В 2021 ГОДУ", false},
 		{"2025-03-19", unchanged, "Об утверждении коэффициента индексации с 1 апреля 2025 г. социальных пенсий", true},
 		{"2017-03-16", unchanged, "Об утверждении коэффициента индексации с 1 апреля 2017 г. социальных пенсий", false},
 		{"2008-02-04", unchanged, "Об установлении Дня юриста", false},
@@ -94,7 +95,10 @@ func TestBankListOfARepublic(t *testing.T) {
 		bankRow(12, "Утратил силу", fmt.Sprintf(name, "30.12.2022", "1437"), "Об утверждении Порядка выдачи удостоверений"),
 		bankRow(13, "Действует без изменений", fmt.Sprintf(name, "26.11.2026", "1295"), "Об установлении публичного сервитута в целях размещения газопровода"),
 		bankRow(14, "Действует без изменений", "Постановление Верховного Совета от 01.02.1992", "О порядке, у которого нет номера"))
-	listed, err := client(t, map[string]string{"list_itself=": page}).Listed(t.Context(), cabinet)
+	// The whole list only tells how many acts there are, texts come year by year.
+	listed, err := client(t, map[string]string{
+		"list_itself=": bankReply(t, 4), "a7type=4&a7from=": "", "a7type=4&a7from=01.01.2022": page,
+	}).Listed(t.Context(), cabinet)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,8 +113,9 @@ func TestIncompleteOfficialListIsAnError(t *testing.T) {
 	act := listedAct{strings.Repeat("a", 64), "О мерах поддержки", "Указ Президента Российской Федерации", "Действует без изменений", "20240123", "63"}
 	row := bankRow(11, "Действует без изменений", "Указ Президента Республики Татарстан от 23.01.2024 № 63", "О мерах поддержки")
 	for address, pages := range map[string]map[string]string{
-		portalList: {"attrsearch": portalReply(t, 2, []listedAct{act})},
-		cabinet:    {"list_itself=": bankReply(t, 2, row)},
+		portalList:       {"attrsearch": portalReply(t, 2, []listedAct{act})},
+		cabinet:          {"list_itself=": bankReply(t, 2, row)},
+		cabinet + "&all": {"list_itself=": bankReply(t, 2), "a7type=4&a7from=": "", "a7type=4&a7from=01.01.2024": bankReply(t, 1, row)},
 	} {
 		listed, err := client(t, pages).Listed(t.Context(), address)
 		if err == nil || !strings.Contains(err.Error(), "promised 2") {

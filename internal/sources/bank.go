@@ -2,6 +2,7 @@ package sources
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -13,11 +14,13 @@ import (
 
 	"github.com/meoyawn/rulaw/internal/catalog"
 	"github.com/meoyawn/rulaw/internal/pravo"
+	"github.com/meoyawn/rulaw/internal/web"
 )
 
 const (
-	bankPage   = 200 // larger pages take the bank longer than several small ones
-	bankAtOnce = 2   // every page makes the bank sort the whole list again
+	bankPage   = 200  // larger pages take the bank longer than several small ones
+	bankAtOnce = 2    // every page makes the bank sort the whole list again
+	bankSince  = 1994 // this year and all the years before it are read together
 	bankRepeal = "Утратил силу"
 )
 
@@ -36,9 +39,9 @@ func (c *Client) bankList(ctx context.Context, u *url.URL) ([]catalog.Listed, er
 	patient := *c.Web
 	patient.Slow = true
 	slow.Web = &patient
-	page := func(number int) (rows []string, total int, _ error) {
+	page := func(ctx context.Context, signed string, start int) (rows []string, total int, _ error) {
 		address := *u
-		address.RawQuery = strings.Replace(u.RawQuery, "searchres=", "list_itself=", 1) + "&sort=7&lstsize=" + strconv.Itoa(bankPage) + "&start=" + strconv.Itoa(number*bankPage)
+		address.RawQuery = strings.Replace(u.RawQuery, "searchres=", "list_itself=", 1) + signed + "&sort=7&lstsize=" + strconv.Itoa(bankPage) + "&start=" + strconv.Itoa(start)
 		content, err := slow.windows1251(ctx, address.String())
 		if err != nil {
 			return nil, 0, err
@@ -50,30 +53,48 @@ func (c *Client) bankList(ctx context.Context, u *url.URL) ([]catalog.Listed, er
 		total, err = strconv.Atoi(promised[1])
 		return strings.Split(content, `<span class="tiny_italic_bold">`)[1:], total, err
 	}
-	first, total, err := page(0)
+	_, total, err := page(ctx, "", 0)
 	if err != nil {
 		return nil, err
 	}
-	pages := make([][]string, max(1, (total+bankPage-1)/bankPage))
-	pages[0] = first
+	// The bank often fails on far pages of a long list, so it is asked for one
+	// year at a time.
+	years := make([][]string, c.Now().Year()-bankSince+1)
 	requests, ctx := errgroup.WithContext(ctx)
 	requests.SetLimit(bankAtOnce)
-	for i := 1; i < len(pages); i++ {
-		requests.Go(func() (err error) {
-			pages[i], _, err = page(i)
-			return err
+	for i := range years {
+		requests.Go(func() error {
+			from := bankSince + i
+			signed := fmt.Sprintf("&a7type=4&a7from=01.01.%d&a7to=31.12.%d&a7date=", from, from)
+			if i == 0 {
+				signed = fmt.Sprintf("&a7type=4&a7from=01.01.1900&a7to=31.12.%d&a7date=", from)
+			}
+			for start, inYear := 0, 1; start < inYear; start += bankPage {
+				rows, promised, err := page(ctx, signed, start)
+				if errors.Is(err, web.ErrNoContent) { // the first days of January
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				years[i], inYear = append(years[i], rows...), promised
+			}
+			return nil
 		})
 	}
 	if err := requests.Wait(); err != nil {
 		return nil, err
 	}
-	rows := slices.Concat(pages...)
+	rows := slices.Concat(years...)
 	met := map[string]bool{}
 	var acts []catalog.Listed
 	for _, row := range rows {
 		state, name := bankState.FindStringSubmatch(row), bankName.FindStringSubmatch(row)
 		if state == nil || name == nil {
 			return nil, fmt.Errorf("a line without a state or a title in the bank's list %s: %.200q", u, row)
+		}
+		if met[name[1]] {
+			continue
 		}
 		met[name[1]] = true
 		label := bankLabel.FindStringSubmatch(clean(name[2]))

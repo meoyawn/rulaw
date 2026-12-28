@@ -45,7 +45,7 @@ func (l *List) Expand(kind Kind, acts []Listed) error {
 			label = "№ " + a.Number + " " + label
 		}
 		label = cmp.Or(a.Label, label)
-		entry := Entry{Topic: Shorten(a.Title), Label: label, Title: a.Title, Number: a.Number, Signed: a.Signed, Level: kind.Level, Addresses: []string{a.Address}}
+		entry := Entry{Topic: Shorten(a.Title), Label: label, Title: a.Title, Number: a.Number, Signed: a.Signed, Level: kind.Level, Addresses: []string{a.Address}, Official: true}
 		name := path.Join(folder, fileName(entry))
 		entry.Path = name
 		for n := 2; met[strings.ToLower(entry.Path)]; n++ {

@@ -25,6 +25,9 @@ const slowPage = 30 * time.Second
 
 const longestDelay = 10 * time.Second
 
+// ErrNoContent is the reply of a search that has found nothing.
+var ErrNoContent = errors.New("HTTP 204, no content")
+
 // Get returns the body of a page. A reply that valid refuses counts as a failure.
 func (c *Client) Get(ctx context.Context, address string, valid func([]byte) error) ([]byte, error) {
 	delay := c.RetryDelay
@@ -77,6 +80,9 @@ func (c *Client) once(ctx context.Context, address string, wait time.Duration) (
 	defer func() { _ = response.Body.Close() }()
 	if !silence.Stop() {
 		return nil, false, fmt.Errorf("no answer in %s", wait)
+	}
+	if response.StatusCode == http.StatusNoContent {
+		return nil, true, ErrNoContent
 	}
 	if code := response.StatusCode; code != http.StatusOK {
 		return nil, code < 500 && code != http.StatusTooManyRequests, fmt.Errorf("HTTP %d", code)

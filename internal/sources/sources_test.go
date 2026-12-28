@@ -43,6 +43,10 @@ func client(t *testing.T, pages map[string]string) *sources.Client {
 			http.NotFound(w, r)
 			return
 		}
+		if pages[best] == "" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		_, _ = io.WriteString(w, pages[best])
 	}))
 	t.Cleanup(server.Close)

@@ -162,7 +162,9 @@ func (f *Folder) Fetch(ctx context.Context, entries []catalog.Entry, force bool)
 					defer mu.Unlock()
 					done++
 					kept := known
-					if text != nil || err == nil { // a text may come without some amendments
+					if err == nil && e.Official && (text == nil && old.State != "" || text != nil && text.State != "") {
+						err = f.retire(e, old, known, &manifest, &report)
+					} else if text != nil || err == nil { // a text may come without some amendments
 						saved := f.keep(e, old, known, text, source, now, force, &manifest, &report)
 						kept = known || saved == nil
 						err = errors.Join(err, saved)
@@ -200,6 +202,7 @@ func (f *Folder) Fetch(ctx context.Context, entries []catalog.Entry, force bool)
 		}
 	}
 	slices.Sort(report.Repealed)
+	slices.Sort(report.Removed)
 	slices.SortFunc(report.Updated, func(a, b Update) int { return cmp.Compare(a.Path, b.Path) })
 	return report, errors.Join(f.save(manifest), f.writeContents(manifest))
 }
@@ -382,6 +385,21 @@ func (f *Folder) keep(e catalog.Entry, old Act, known bool, text *sources.Text, 
 	return nil
 }
 
+// retire drops an act that an official list still names, while the text itself
+// says that it is no longer in force. An act with its own line stays and gets a
+// warning, because a person has asked for it.
+func (f *Folder) retire(e catalog.Entry, old Act, known bool, manifest *Manifest, report *Report) error {
+	if !known {
+		return nil
+	}
+	if _, err := f.archive(old); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	delete(manifest.Acts, e.Addresses[0])
+	report.Removed = append(report.Removed, old.Path)
+	return nil
+}
+
 // dropUnlisted archives texts whose lines left the list.
 func (f *Folder) dropUnlisted(entries []catalog.Entry, manifest *Manifest, report *Report) error {
 	listed := map[string]bool{}
@@ -398,7 +416,6 @@ func (f *Folder) dropUnlisted(entries []catalog.Entry, manifest *Manifest, repor
 		delete(manifest.Acts, address)
 		report.Removed = append(report.Removed, a.Path)
 	}
-	slices.Sort(report.Removed)
 	return nil
 }
 

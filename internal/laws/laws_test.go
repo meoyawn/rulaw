@@ -111,11 +111,16 @@ func (f *fixture) fetch(markdown string) laws.Report {
 	if err != nil {
 		f.t.Fatal(err)
 	}
+	return f.fetchActs(entries.Acts)
+}
+
+func (f *fixture) fetchActs(entries []catalog.Entry) laws.Report {
+	f.t.Helper()
 	folder := laws.Folder{
 		Dir: f.dir, Source: f.site, Progress: io.Discard, Now: func() time.Time { return f.now },
 		Lists: f.lists,
 	}
-	report, err := folder.Fetch(f.t.Context(), entries.Acts, false)
+	report, err := folder.Fetch(f.t.Context(), entries, false)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -200,6 +205,40 @@ func TestRepealedActIsReportedAndMarked(t *testing.T) {
 			f.holds(report.Repealed[0], "внимание: источник отмечает, что акт больше не действует: "+repealed.State)
 		}
 	}
+}
+
+// Official lists keep naming repealed acts, only the text tells the truth.
+func TestRepealedActOfAnOfficialListIsNotKept(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	entries, err := catalog.Parse(sourcesList)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const order, stale = "https://bank/order", "https://bank/stale"
+	f.site.texts[order] = text("1", "2025-01-10", "Порядок выдачи справок.")
+	repealed := text("1", "2025-01-10", "Прежний порядок.")
+	repealed.State = "Утратил силу - Постановление от 01.02.2026 г. № 5"
+	f.site.texts[stale] = repealed
+	if err := entries.Expand(catalog.Kind{Level: catalog.Tatarstan, Folder: "Постановления"}, []catalog.Listed{
+		{Address: order, Number: "1", Signed: "2025-01-10", Title: "О справках"},
+		{Address: stale, Number: "2", Signed: "2025-01-10", Title: "О прежнем порядке"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const file = "Татарстан/Постановления/2025-01-10 № 1 О справках.md"
+	if report := f.fetchActs(entries.Acts); report.Total != 4 || len(report.Failed) != 0 {
+		t.Errorf("got %+v, want four acts without the repealed one", report)
+	}
+	f.holds(file, "Порядок выдачи справок.")
+
+	gone := text("2", "2026-02-01", "Порядок выдачи справок.")
+	gone.State = repealed.State
+	f.site.texts[order] = gone
+	if report := f.fetchActs(entries.Acts); !reflect.DeepEqual(report.Removed, []string{file}) || report.Total != 3 {
+		t.Errorf("got %+v, want %s removed", report, file)
+	}
+	f.holds("Архив/Татарстан/Постановления/2025-01-10 № 1 О справках (редакция 2025-01-10).md", "Порядок выдачи справок.")
 }
 
 func TestListedChangesMoveFiles(t *testing.T) {
