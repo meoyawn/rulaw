@@ -110,7 +110,7 @@ Open weights now match or beat closed APIs on dense retrieval: Nemotron-3-Embed-
 
 Voyage (except nano), OpenAI, Google and Cohere models are reached through their APIs; no open weights for them were seen.
 
-**Local evidence, Russian legal codes (27 December 2026).** 50 plain-language questions, right article in top 1 / top 3 / top 8: words only 6 / 8 / 15; Giga-3B dense 34 / 45 / 49; hybrid with word weight 0.1: 32 / 45 / 48 — local file `/Users/meoyawn/Developer/rulaw/README.md`
+**Local evidence, Russian legal codes (27 December 2026).** 50 plain-language questions, right article in top 1 / top 3 / top 8: words only 6 / 8 / 15; Giga-3B dense 34 / 45 / 49; hybrid with word weight 0.1: 32 / 45 / 48 — `README.ru.md` in this repository
 
 ### Inferences
 

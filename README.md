@@ -1,144 +1,94 @@
 # rulaw
 
-Законы на этом Mac. В папке `laws/` лежат тексты: Россия, Татарстан и Казань. По 24 федеральным кодексам работает ещё и поиск: по смыслу, по словам и точно по номеру статьи. ИИ-ассистент ищет и читает тексты прямо в папке и сам пишет ответ со ссылками на статьи. Интернет нужен только для обновления базы.
+A local knowledge base of Russian law for AI assistants: 10,501 official documents kept current by one command, with retrieval that is measured, not assumed.
 
-Программ две, и обновление разделено на два шага:
+[Инструкция на русском](README.ru.md) · [Design decisions](DECISIONS.md) (Russian) · [Research report](reports/Базы%20знаний%20по%20праву%202026.md) (Russian)
 
-| Программа | Что делает |
-|---|---|
-| `rulaw-build fetch` | Шаг 1: скачивает тексты законов в `laws/` |
-| `rulaw-build index` | Шаг 2: переносит кодексы из `laws/` в поиск и считает векторы. Интернет не нужен |
-| `rulaw-build update` | Оба шага подряд |
-| `rulaw` | Только читает базу поиска: ищет, отдаёт статьи и оглавления |
+An assistant answering a legal question needs the rule that is in force today, at the right level: federal, regional or city. rulaw collects those texts from official state, court and city sites, keeps them as Markdown in git, and gives the assistant search and exact lookup. It runs on a laptop, with no server and no paid API.
 
-Список кодексов, даты редакций и настройки модели `rulaw` берёт из самой базы. Поэтому после обновления, в том числе через несколько лет, менять его не нужно.
-
-## Как пользоваться
-
-```sh
-rulaw search "сосед залил квартиру, кто платит"
-rulaw search "возмещение вреда имуществу" --words "залив вред собственник" --in ГК,ЖК
-rulaw get "ст. 158.1 УК" "ГК 1064"
-rulaw get "НК 220" --outline      # части длинной статьи и их размеры
-rulaw get "НК 220" --part 3
-rulaw toc СК                      # главы
-rulaw toc СК "глава 7"            # статьи главы
-rulaw status                      # редакции и дата последней проверки
+```mermaid
+flowchart LR
+  S[Official sites] -->|rulaw-build fetch| L[laws/<br>10,501 Markdown files in git]
+  L -->|rulaw-build index| D[(SQLite<br>FTS5 + vectors<br>24 codes)]
+  D -->|rulaw search, get, toc| A[AI assistant]
+  L -->|grep, read| A
 ```
 
-Ответы приходят в JSON. Полное описание команд и полей: `rulaw --help`.
+## What the measurements showed
 
-Сервера и фоновых процессов нет: каждый поиск по смыслу сам загружает модель, считает и завершается. `--mode words`, `get`, `toc` и `status` обходятся без модели.
+**1. Rewriting the question matters more than the type of index.** 119 everyday questions about randomly chosen articles, 27,136 fragments. The queries were rewritten in legal language by a model that saw only the question.
 
-После установки первый поиск может занять около 20 секунд: macOS один раз компилирует программу модели под видеоядро и запоминает результат.
+| Search | Right article first | In the first 8 |
+|---|---:|---:|
+| Words (BM25), question as asked | 20 | 53 |
+| Words, one rewritten query | 97 | 114 |
+| Embeddings, question as asked | 73 | 111 |
+| Embeddings, rewritten question | 105 | 119 |
+| Words and embeddings, rewritten, fused equally (RRF) | 94 | 117 |
+| 100 fragments by words, reordered by embeddings | 106 | 119 |
+| **Assistant searching by itself, words only** | **115** | **118** (among the 3 it named) |
 
-## Тексты законов: папка `laws/`
+The assistant (Claude Opus 5.6) needed 1.9 queries per question on average. This base was built for the experiment and is not in the repository; the [notes](research_notes/Базы%20знаний%20по%20праву%202026/own_measurements.md) (Russian) describe it. Equal-weight fusion, the usual default, made the first place worse than embeddings alone.
 
-```
-laws/
-  СОДЕРЖАНИЕ.md            сколько чего лежит и какие тексты отстали
-  Содержание/              списки документов со ссылками, по одному на раздел
-  Россия/                  Конституция, кодексы, законы, постановления и указы, Конституционный Суд, Пленум и обзоры Верховного Суда
-  Татарстан/               Конституция, кодексы, законы, постановления и указы, обзоры Верховного суда республики
-  Казань/                  решения Думы, постановления Исполкома и Мэра
-  Архив/                   прежние редакции, появляется после первых изменений
-```
+**2. Scale hurts, and local rules suffer first.** The same questions over the whole folder, 539,331 fragments, words only. One question was dropped because its law had been repealed.
 
-Каждый документ — один файл Markdown. В начале файла написано, о чём он, номер и дата, дата редакции, ссылка на источник и поле `внимание`, если на что-то нужно смотреть осторожно. Что там бывает:
+| Search over everything | First | First 3 | First 8 | of |
+|---|---:|---:|---:|---:|
+| Question as asked | 8 | 12 | 22 | 118 |
+| One rewritten query | 76 | 95 | 102 | 118 |
+| One rewritten query, each level searched separately | 79 | 98 | 107 | 118 |
 
-- **Правок в самом тексте нет.** Источник выложил документ и правки к нему отдельно. Правки стоят в конце файла по порядку, применять их нужно по очереди.
-- **Есть более поздние поправки.** Источник ещё не внёс их в текст. Сами поправки лежат в папке «Свежие поправки» того же уровня.
-- **Текст распознан со скана.** Цифры и имена сверяйте с источником.
-- **Таблицы восстановлены из PDF.** Ячейки могли перемешаться, поэтому цифры из таблиц тоже сверяйте.
+Federal texts crowd out city rules: Kazan has 12 of 19 in the first 8, and 15 of 19 when its level is searched separately. `go run ./eval/corpus` reproduces this table in about a minute and a half, without a model.
 
-Что скачивать, решает [SOURCES.md](SOURCES.md). Он повторяет папку: уровень, вид документа, год. Чтобы добавить документ, допишите в нужный подраздел строку `- **О чём:** [№ и дата](ссылка) название` и запустите `rulaw-build fetch`. Строка `- **Подряд:** [название](адрес перечня)` означает все действующие документы вида: программа берёт их из официального перечня, а разовые (награды, назначения, субсидии) отсеивает по названию. Если нужный документ отсеялся, допишите его отдельной строкой. Если попал лишний, запишите его курсивом в «Не скачивается». Если текст есть в двух местах, поставьте в строке обе ссылки: программа возьмёт более свежий. Правки, которых в тексте нет, перечисляют под документом строкой `  - Правки: [№ и дата](ссылка), …`. Если мэрия выложила текст с уже внесёнными правками, допишите в конец названия «текст с правками от ДД.ММ.ГГГГ».
+**3. Hybrid search over the 24 codes.** 50 everyday questions, weights tuned on 20 and checked on the other 30.
 
-Папка хранится в git, репозиторий приватный. После обновления текстов закоммитьте её: в истории видно, что изменилось в законах.
+| Search | First | First 3 | First 8 | First 8, held-out 30 |
+|---|---:|---:|---:|---:|
+| Words | 6 | 8 | 15 | 10 |
+| Embeddings | 34 | 45 | 49 | 29 |
+| Hybrid (default) | 32 | 45 | 48 | 28 |
 
-Ассистент узнаёт о папке из навыка `~/.agents/skills/rulaw/SKILL.md`: в нём одна строка с путём.
+Embeddings cover only the codes so far. The rest would take over 13 hours on this laptop, and on the smaller base they could fix one question out of 119. The second table is the reason to revisit that: reordering the best fragments by meaning comes next.
 
-## Как обновлять
+## How it is built
 
-```sh
-rulaw-build update               # всё сразу
-rulaw-build fetch                # только тексты
-rulaw-build index                # только поиск
-rulaw-build index --no-vectors   # поиск по словам, векторы посчитать позже
-```
+- **Knows when a text is stale.** Official consolidated texts lag behind by weeks or months. Every update compares them with the official lists of new acts, saves the missing amendment in the same folder tree and puts a warning in the header of the outdated text. Today 87 documents carry one.
+- **Fails closed.** An incomplete list stops the update, and a text that suddenly lost 40% of its length does not replace the old one. Otherwise a bad reply from a server would quietly delete laws.
+- **Copes with real sources.** The state portal drops up to half of requests; the state bank fails on far pages, so it is read year by year. Text is always preferred to a scan, and macOS OCR is the last resort. See [`internal/sources`](internal/sources).
+- **Splits by structure.** Articles are cut along their own parts, and each fragment carries its code, chapter and title. Article 158¹ is indexed as 158.1, not 1581. See [`internal/act`](internal/act).
+- **Runs the model in-process.** Giga-Embeddings 3B goes through `llama.cpp` and cgo on the GPU. A semantic search takes about 1 s including loading the model, then frees the memory. See [`internal/embed`](internal/embed).
+- **Recomputes only what changed.** An update with no news takes 10 minutes for the texts and 1 second for the index.
+- **Checks its own benchmark.** Each question stores a quote from the right article, so a changed law breaks the evaluation instead of silently spoiling it.
 
-`fetch` идёт около 10 минут, а при медленном интернете дольше. Если Mac уснёт, пропадёт сеть и обновление остановится, ничего не изменив. Чтобы он не заснул:
+## Limits
 
-```sh
-caffeinate -i ./bin/rulaw-build fetch
-```
+- The questions were written by a model from the article text, each with one right article. Real questions are vaguer and often need several rules at once. Kazan and Tatarstan have only about 20 questions each.
+- The assistant was measured on the smaller base, not on the whole folder.
+- Orders of ministries and rulings in individual cases are left out on purpose: the state bank does not reliably mark repealed orders, and there are millions of rulings.
+- One-off acts are filtered out by title, so a useful act can be missed.
 
-`fetch` спрашивает у каждого источника действующую редакцию и заменяет только изменившиеся тексты. Прежняя редакция уходит в `laws/Архив`: старые споры решаются по закону, который действовал тогда. Потом программа сверяет федеральные законы, постановления Правительства, акты Татарстана и Казани с официальными списками новых документов и помечает тексты, которые отстали. `index` пересчитывает только изменившиеся фрагменты. Обе команды можно прервать и запустить снова, `rulaw` в это время работает.
+## Run it
 
-- Законы меняются часто, поэтому обновлять стоит примерно раз в месяц. Если новая редакция уже вступила в силу, а база поиска старая, `rulaw` предупредит полем `outdated`.
-- Если источник отдал что-то странное, например закон без десятой части текста, прежний текст останется, а команда сообщит об ошибке.
-- В поле `repealed` команда перечисляет законы, которые источник отметил как отменённые. В самом файле об этом будет строка `внимание`. Если у такого закона есть своя строка в `SOURCES.md`, перенесите её в «Не скачивается» и выделите курсивом, а не жирным: текст уйдёт в `laws/Архив`. Документы из строк «Подряд» уходят в архив сами.
-- Если официальный перечень пришёл не полностью, `fetch` останавливается и ничего не меняет. Просто запустите его ещё раз.
-- В поле `new` команда перечисляет новые законы, которых нет в `SOURCES.md`. Нужные допишите туда.
-- Если на [странице кодексов](http://pravo.gov.ru/codex/) появится новый кодекс, он попадёт в поле `unlisted`. Добавить его в поиск: `rulaw-build add КОД "Название" HASH`, затем `rulaw-build update`.
+The texts need nothing: clone the repository and point an assistant at `laws/`. Expect about 110 MB to download and 800 MB on disk.
 
-## Установка
-
-Нужны Go 1.27 и Xcode Command Line Tools.
+The programs need a Mac with Apple Silicon, Go 1.27 and Xcode Command Line Tools:
 
 ```sh
 go build -o bin/ ./cmd/...
+./bin/rulaw-build index --no-vectors
+./bin/rulaw search --mode words "возмещение вреда имуществу гражданина"
+./bin/rulaw get "ГК 1064"
 ```
 
-Модель (3,4 ГБ) скачивается один раз:
-
-```sh
-cd ~/Library/Application\ Support/rulaw/models
-curl -fLO -C - https://huggingface.co/ai-babai/giga-embeddings-0826-3b-gguf/resolve/main/giga-embeddings-0826-3b-q8_0.gguf
-shasum -a 256 giga-embeddings-0826-3b-q8_0.gguf  # 8c75a39b…96d6f9, целиком в DECISIONS.md
-```
-
-## Как устроено
-
-- **Источники:** федеральные законы, постановления, указы и решения Конституционного Суда с `actual.pravo.gov.ru`, практика с сайтов Верховного Суда и Верховного суда Татарстана, законы Татарстана и часть актов Казани из банка `pravo.gov.ru`, городские правила с `kzn.ru`, новые законы Татарстана с сайта Госсовета. Полный список в [SOURCES.md](SOURCES.md). Файлы DOC, RTF и PDF читают встроенные средства macOS, сканы распознаёт она же. Пометки портала о поправках отделены от текста нормы. В поле `notes` остаются важные: решения Конституционного Суда, особенности применения, будущие изменения.
-- **Фрагменты:** статья делится по своим частям и пунктам. К фрагменту добавлены кодекс, глава и заголовок статьи. Утратившие силу статьи поиск не находит, `get` их отдаёт с пометкой.
-- **Поиск по смыслу:** Giga-Embeddings 3B, полный перебор векторов. Модель считает на видеоядре внутри самой программы, через библиотеку `llama.cpp` на C/C++. Её копия лежит в `internal/embed/llama`, поэтому `brew upgrade` ничего не сломает. Взять версию новее: `brew upgrade llama.cpp`, затем `internal/embed/llama/vendor.sh`. Программы ищут библиотеку по этому пути: если перенести папку проекта, соберите их заново.
-- **Поиск по словам:** SQLite FTS5 с русским стеммингом.
-- **Данные:** `~/Library/Application Support/rulaw` или `$RULAW_HOME`.
-
-Почему выбрано именно так: [DECISIONS.md](DECISIONS.md).
-
-## Проверка
+Search by meaning also needs a 3.4 GB model and about 2 h 20 min to embed the codes, see [the manual](README.ru.md#установка).
 
 ```sh
 go test ./...
-go run ./eval -v   # качество поиска на вопросах из eval/questions.json
+go run ./eval/corpus
 ```
 
-Замеры 27.12.2026 на MacBook Pro M1 Pro, 16 ГБ.
+## License
 
-**Качество.** 50 вопросов обычным языком, ответы сверены с текстом статей. Веса подбирались только на 20 вопросах, остальные 30 отложены. В таблице: сколько раз нужная статья оказалась первой, в первой тройке и в первой восьмёрке.
+The code is [MIT](LICENSE). `llama.cpp` and `libomp` ship with their own licenses in `internal/embed/llama/lib`. The texts in `laws/` are official documents, which Russian copyright does not cover (Civil Code, article 1259, paragraph 6).
 
-| Поиск | Все 50 | Отложенные 30 |
-|---|---|---|
-| По словам | 6 / 8 / 15 | 5 / 6 / 10 |
-| По смыслу | 34 / 45 / 49 | 18 / 27 / 29 |
-| Гибрид (по умолчанию) | 32 / 45 / 48 | 16 / 27 / 28 |
-
-- Слова самого вопроса пользы не дали, поэтому в гибриде у них малый вес 0,1. Слова из `--words` весят больше, 0,7: это значение выбрано из общих соображений и не измерено.
-- **Промахи гибрида** (статья не в первой восьмёрке): «сосед залил квартиру, кто платит за ремонт?», ст. 1064 ГК на 9-м месте; «хозяин съёмной квартиры посреди срока поднял цену», ст. 682 ГК на 10-м. Если переформулировать вопрос языком закона, статьи оказываются на 1-м и 2-м месте.
-
-**Скорость и память**
-
-| Что | Сколько |
-|---|---|
-| Поиск вместе с загрузкой модели | около 1 с; два одновременно по 1,2–1,7 с |
-| То же, если модель вытеснена из памяти | 1,6–2,2 с |
-| `get`, `toc`, `status`, поиск по словам | 0,01–0,03 с |
-| Память во время поиска | около 3,7 ГБ, после ответа освобождается |
-| Полный расчёт базы | 24 328 фрагментов, около 2,9 в секунду, примерно 2 ч 20 мин |
-| `rulaw-build fetch` без изменений | 10 мин на 10 501 документ, половину этого времени читается перечень Кабинета Министров Татарстана |
-| `rulaw-build index` без изменений | 1 с |
-| Размер базы поиска | 330 МБ и 3,4 ГБ модель |
-| Папка `laws/` | 803 МБ: Россия 8 437 документов, Татарстан 1 839, Казань 225 |
-
-Сколько занимает первое скачивание всей папки, одним запуском не измерено: счёт идёт на десятки минут.
+This is not legal advice. Every file links to its official source: check it before relying on the text.
