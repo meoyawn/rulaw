@@ -73,6 +73,9 @@ type Source interface {
 	// Load returns the act at an address, or nil when its key is still have.
 	Load(ctx context.Context, address, have string) (*sources.Text, error)
 	PublishedSince(ctx context.Context, list, since, today string) ([]sources.Published, error)
+	// Publication returns the text of a published act, or nil when its key is
+	// still have.
+	Publication(ctx context.Context, p sources.Published, have string) (*sources.Text, error)
 	// Codes returns the official list of codes: hash to title.
 	Codes(ctx context.Context) (map[string]string, error)
 }

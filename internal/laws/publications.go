@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/meoyawn/rulaw/internal/act"
 	"github.com/meoyawn/rulaw/internal/catalog"
 	"github.com/meoyawn/rulaw/internal/sources"
 )
@@ -27,6 +28,8 @@ type Amendment struct {
 	Level     string   `json:"level"`
 	Path      string   `json:"path"`
 	Targets   []string `json:"targets"` // addresses of the acts it changes
+	Key       string   `json:"key"`     // changes when the source changes the text
+	Typed     bool     `json:"typed"`   // not recognised from a scan
 }
 
 // List is an official list of new acts.
@@ -37,9 +40,9 @@ type List struct {
 	// Folders hold the acts that such an act can change: a resolution of a
 	// cabinet cannot change a law, even when it names one. Empty means all.
 	Folders []string
-	// Applied means that the source of the texts applies such acts in time, so
-	// amendments are not looked for.
-	Applied bool
+	// Gazette means that such acts name the gazette right after every act they
+	// change, and only after those.
+	Gazette bool
 	// Read opens the files of amending acts, because titles do not name all
 	// acts that they change.
 	Read bool
@@ -49,7 +52,8 @@ type List struct {
 
 // Lists are the official publication lists to follow.
 var Lists = []List{
-	{Address: sources.FederalLaws, Level: catalog.Russia, Name: "Федеральный закон", Applied: true, ReportNew: true},
+	{Address: sources.ConstitutionalLaws, Level: catalog.Russia, Name: "Федеральный конституционный закон", Folders: []string{"Конституционные законы"}, Gazette: true, Read: true, ReportNew: true},
+	{Address: sources.FederalLaws, Level: catalog.Russia, Name: "Федеральный закон", Folders: []string{codesFolder, "Федеральные законы"}, Gazette: true, Read: true, ReportNew: true},
 	{Address: sources.Government, Level: catalog.Russia, Name: "Правительство РФ", Folders: []string{"Постановления Правительства"}},
 	{Address: sources.Council, Level: catalog.Tatarstan, Name: "Закон Республики Татарстан", Folders: []string{"Законы", "Конституция и кодексы"}, Read: true, ReportNew: true},
 	{Address: "https://pravo.tatarstan.ru/npa_kabmin/post", Level: catalog.Tatarstan, Name: "Кабинет Министров", Folders: []string{"Постановления и указы"}},
@@ -59,6 +63,7 @@ var Lists = []List{
 
 const (
 	amendmentsFolder = "Свежие поправки"
+	codesFolder      = "Кодексы"
 	firstWindow      = 550 * 24 * time.Hour // how far the first run looks back
 	overlap          = 30 * 24 * time.Hour  // later runs reread, publications come late
 	signedBefore     = 120 * 24 * time.Hour // an act is published within this time
@@ -66,13 +71,19 @@ const (
 
 var (
 	amending = regexp.MustCompile(`(?i)внесени[ие] изменени|утративш|приостановлени`)
-	// Changes of maps and single plots do not touch any text.
-	mapsOnly = regexp.MustCompile(`(?i)в части (?:изменения )?(?:границ|установления границ)|проект(?:а|у)? (?:планировки|межевания)|о переводе земельн`)
+	// Changes of maps, single plots and treaties do not touch any text.
+	elsewhere = regexp.MustCompile(`(?i)^о ратификации|в части (?:изменения )?(?:границ|установления границ)|проект(?:а|у)? (?:планировки|межевания)|о переводе земельн`)
 	// Yearly budgets change every month and have hundreds of scanned pages.
-	budgets = regexp.MustCompile(`(?i)о бюджете .*на \d{4} год`)
+	budgets = regexp.MustCompile(`(?i)о (?:федеральном )?бюджете .*на \d{4} год`)
 	routine = regexp.MustCompile(`(?i)бюджет|о переводе земельн|нормативов финансового обеспечения|коэффициента, отражающего|о ратификации|о денонсации|о прекращении действия|страховых тарифах|ожидаемом периоде|о плане работы|об установлении границ|публичных слушаний|протест|прогнозном плане|о назначении|об избрании|о присвоении|о награждении|об упразднении|о создании .*суд|об отчете|о протоколе`)
 	refers  = regexp.MustCompile(`от\s+(\d{1,2}\s+[а-я]+\s+\d{4}|\d{2}\.\d{2}\.\d{4})\s*(?:года|г\.)?\s*(?:№|N)\s*([0-9А-ЯA-Zа-я/\x{2010}-\x{2013}-]*[0-9А-ЯA-Zа-я])`)
 	changes = regexp.MustCompile(`(?i)внести|следующ(?:ие|ее) изменени|утративш|приостановить`)
+	gazette = regexp.MustCompile(`(?i)собрани\p{L}+ законодательства|ведомост\p{L}+ съезда`)
+	// An act that is changed may itself be called "О внесении изменений в …".
+	nested = regexp.MustCompile(`(?i)["«“„]\s*о внесении изменени`)
+	quoted = regexp.MustCompile(`["«“„][^"»”“]*["»”“]`)
+	// "в части первую и вторую Налогового кодекса"
+	codeParts = regexp.MustCompile(`(?i)част\p{L}+((?:[\s,]+(?:и\s+)?(?:перв|втор|трет|четв)\p{L}+)+)\s+(\p{L}+)\s+кодекса`)
 )
 
 // applyPublications finds amendments that the texts lack, saves them next to
@@ -144,78 +155,90 @@ func (f *Folder) follow(ctx context.Context, list List, entries []catalog.Entry,
 	f.progress("%s: %d publications since %s", list.Name, len(published), since)
 
 	acts := list.changeable(manifest.Acts)
-	found := make([]*Amendment, len(published))
+	type result struct {
+		read      bool
+		amendment *Amendment // nil when it changes nothing here
+	}
+	results := make([]result, len(published))
 	var requests errgroup.Group
 	requests.SetLimit(perHost)
 	for i, p := range published {
-		if !amending.MatchString(p.Title) || mapsOnly.MatchString(p.Title) {
+		if !amending.MatchString(p.Title) || elsewhere.MatchString(p.Title) {
 			if list.ReportNew && !amending.MatchString(p.Title) && !routine.MatchString(p.Title) && !listed(entries, list.Level, p) {
 				report.New = append(report.New, fmt.Sprintf("%s № %s, опубликован %s: %s", list.Name, p.Number, p.Date, p.Title))
 			}
 			continue
 		}
-		if _, known := manifest.Amendments[p.Address]; known || list.Applied {
+		old, known := manifest.Amendments[p.Address]
+		if known && (old.Typed || p.Hash == "") {
 			continue
 		}
-		named, namesakes := targetsIn(p.Title, acts), []string(nil)
-		if len(named) == 0 {
-			namesakes = targetsByName(p.Title, acts)
+		titled, namesakes := targetsIn(p.Title, acts), []string(nil)
+		if len(titled) == 0 {
+			namesakes = append(targetsByName(p.Title, acts), codesIn(p.Title, acts)...)
 		}
-		if (!list.Read || budgets.MatchString(p.Title)) && len(pending(p, slices.Concat(named, namesakes), bodies)) == 0 {
+		if !known && (!list.Read || budgets.MatchString(p.Title)) && len(pending(p, slices.Concat(titled, namesakes), bodies)) == 0 {
 			continue
 		}
 		requests.Go(func() error {
-			text, err := f.Source.Load(ctx, p.Address, "")
+			text, err := f.Source.Publication(ctx, p, old.Key)
 			if err != nil {
 				return fmt.Errorf("№ %s of %s: %w", p.Number, p.Date, err)
 			}
-			numbered := false
-			for _, b := range text.Document.Blocks {
-				if changes.MatchString(b.Text) {
-					numbered = numbered || refers.MatchString(b.Text)
-					named = append(named, targetsIn(b.Text, acts)...)
-				}
+			if text == nil {
+				return nil
 			}
+			named, decided := list.changed(text.Document, acts)
 			// Several laws may have one name, so the number decides, unless it
 			// was recognised from a scan.
-			if !numbered || text.Scanned {
+			if !decided || text.Scanned && (len(named) == 0 || !list.Gazette) {
 				named = append(named, namesakes...)
 			}
+			named = append(named, titled...)
 			slices.Sort(named)
 			targets := pending(p, slices.Compact(named), bodies)
-			if len(targets) == 0 {
+			results[i].read = true
+			if len(targets) == 0 && (len(named) > 0 || !text.Scanned) {
 				return nil
 			}
 			a := Amendment{
-				Number: p.Number, Published: p.Date, Title: p.Title, Level: list.Level, Targets: targets,
+				Number: p.Number, Published: p.Date, Title: p.Title, Level: list.Level, Targets: targets, Key: text.Key, Typed: !text.Scanned,
 				Path: path.Join(list.Level, amendmentsFolder, strings.ReplaceAll(p.Date+" "+list.Name+" № "+p.Number, "/", "-")+extension),
 			}
-			found[i] = &a
+			results[i].amendment = &a
 			var names []string
 			for _, target := range targets {
 				names = append(names, manifest.Acts[target].Path)
 			}
 			head := header(Act{Topic: "поправки, которых ещё нет в основных текстах", Label: list.Name + " № " + p.Number + ", опубликован " + p.Date, Title: p.Title, Level: list.Level, Source: p.Address, Scanned: text.Scanned})
-			head = strings.TrimSuffix(head, headerMark+"\n") + "меняет: " + strings.Join(names, "; ") + "\n" + headerMark + "\n"
+			head = strings.TrimSuffix(head, headerMark+"\n") + "меняет: " + cmp.Or(strings.Join(names, "; "), "в папке таких актов не нашлось") + "\n" + headerMark + "\n"
 			return f.write(a.Path, head+text.Document.Markdown())
 		})
 	}
-	if err := requests.Wait(); err != nil {
-		return err
-	}
-	for i, a := range found {
-		if a != nil {
-			manifest.Amendments[published[i].Address] = *a
+	err = requests.Wait()
+	for i, r := range results { // even after an error: reading a scan again takes minutes
+		address := published[i].Address
+		if old, known := manifest.Amendments[address]; r.amendment != nil {
+			manifest.Amendments[address] = *r.amendment
+		} else if r.read && known {
+			if err := f.remove(old.Path); err != nil {
+				return err
+			}
+			delete(manifest.Amendments, address)
 		}
+	}
+	if err != nil {
+		return err
 	}
 	manifest.Scanned[list.Name] = f.Now().Format(time.DateOnly)
 	return nil
 }
 
 // mark writes warnings into outdated texts and deletes amendments that all
-// texts already contain.
+// texts already contain. Those that change no text here stay for a while.
 func (f *Folder) mark(bodies map[string]string, manifest *Manifest, report *Report) error {
 	warnings := map[string][]string{}
+	recent := f.Now().Add(-overlap).Format(time.DateOnly)
 	for address, a := range manifest.Amendments {
 		p := sources.Published{Date: a.Published, Number: a.Number}
 		var left []string
@@ -224,7 +247,7 @@ func (f *Folder) mark(bodies map[string]string, manifest *Manifest, report *Repo
 				left = append(left, target)
 			}
 		}
-		if len(left) == 0 {
+		if len(left) == 0 && (len(a.Targets) > 0 || a.Published < recent) {
 			if err := f.remove(a.Path); err != nil {
 				return err
 			}
@@ -260,9 +283,6 @@ func (f *Folder) mark(bodies map[string]string, manifest *Manifest, report *Repo
 func (f *Folder) bodies(m Manifest) (map[string]string, error) {
 	bodies := map[string]string{}
 	for _, list := range f.Lists {
-		if list.Applied {
-			continue
-		}
 		for address, a := range list.changeable(m.Acts) {
 			if _, ok := bodies[address]; ok {
 				continue
@@ -290,6 +310,9 @@ func (l List) changeable(acts map[string]Act) map[string]Act {
 
 // targetsByName finds acts whose name stands in a title.
 func targetsByName(title string, acts map[string]Act) (found []string) {
+	if own := outer(title); amending.MatchString(own) { // else the whole title is in quotes
+		title = own
+	}
 	words := stems(title)
 	for address, a := range acts {
 		name := stems(cmp.Or(a.Title, a.Topic))
@@ -298,6 +321,71 @@ func targetsByName(title string, acts map[string]Act) (found []string) {
 		}
 	}
 	return found
+}
+
+// changed finds acts that the text of an amendment changes, and tells whether
+// the text names them clearly.
+func (l List) changed(d act.Document, acts map[string]Act) (found []string, decided bool) {
+	for _, b := range d.Blocks {
+		for rest := b.Text; l.Gazette; {
+			at := gazette.FindStringIndex(rest)
+			if at == nil {
+				break
+			}
+			codes := codesIn(rest[:at[0]], acts)
+			found = append(append(found, codes...), targetsIn(rest[:at[0]], acts)...)
+			decided = decided || len(codes) > 0 || refers.MatchString(rest[:at[0]])
+			rest = rest[at[1]:]
+		}
+		if !l.Gazette && changes.MatchString(b.Text) {
+			found = append(found, targetsIn(b.Text, acts)...)
+			decided = decided || refers.MatchString(b.Text)
+		}
+	}
+	return found, decided
+}
+
+// codesIn finds codes, which are cited without a number: "в статью 5 части
+// второй Налогового кодекса Российской Федерации". A code in quotes belongs to
+// the name of another law, "О введении в действие Земельного кодекса".
+func codesIn(text string, acts map[string]Act) (found []string) {
+	text = quoted.ReplaceAllString(outer(text), " ")
+	text = strings.ReplaceAll(strings.Join(strings.Fields(text), " "), " Российской Федерации", "")
+	words := stems(text)
+	for address, a := range acts {
+		if path.Base(path.Dir(a.Path)) != codesFolder {
+			continue
+		}
+		name, part, _ := strings.Cut(a.Topic, ", часть ")
+		if contains(words, stems(name)) && namesPart(text, name, part) {
+			found = append(found, address)
+		}
+	}
+	return found
+}
+
+// namesPart tells whether a text means this part of a code. Without any part
+// it means all of them.
+func namesPart(text, code, part string) bool {
+	other := false
+	for _, match := range codeParts.FindAllStringSubmatch(text, -1) {
+		if part == "" || !contains(stems(code), stems(match[2])) {
+			continue
+		}
+		if contains(stems(match[1]), stems(part)) {
+			return true
+		}
+		other = true
+	}
+	return !other
+}
+
+// outer drops the name of an amending act that is itself changed.
+func outer(text string) string {
+	if at := nested.FindStringIndex(text); at != nil {
+		return text[:at[0]]
+	}
+	return text
 }
 
 // targetsIn finds acts by "от 18.10.2006 № 4-12".

@@ -61,6 +61,10 @@ func (s *site) Load(_ context.Context, address, have string) (*sources.Text, err
 	return &text, nil
 }
 
+func (s *site) Publication(ctx context.Context, p sources.Published, have string) (*sources.Text, error) {
+	return s.Load(ctx, p.Address, have)
+}
+
 func (s *site) PublishedSince(_ context.Context, _, since, _ string) (found []sources.Published, _ error) {
 	for _, p := range s.published {
 		if p.Date >= since {
@@ -381,7 +385,7 @@ func TestAmendmentNamesTheActByNumber(t *testing.T) {
 			f := newFixture(t)
 			f.site.texts[old] = text("1", "", "Прежний закон.")
 			f.site.texts[current] = text("2", "", "Действующий закон.")
-			f.site.published = []sources.Published{{Date: "2025-12-26", Number: "49-ЗРТ", Title: "О внесении изменений в Закон Республики Татарстан «Об Общественной палате Республики Татарстан»", Address: change}}
+			f.site.published = []sources.Published{{Date: "2025-12-26", Number: "49-ЗРТ", Title: "Закон Республики Татарстан «О внесении изменений в Закон Республики Татарстан «Об Общественной палате Республики Татарстан»", Address: change}}
 			amendment := text("x", "", test.change)
 			amendment.Scanned = test.scanned
 			f.site.texts[change] = amendment
@@ -420,7 +424,7 @@ func TestGovernmentAmendmentBeforeThePortalAppliesIt(t *testing.T) {
 	f := newFixture(t)
 	f.lists = nil
 	for _, l := range laws.Lists {
-		if l.Level == catalog.Russia {
+		if l.Name == "Правительство РФ" {
 			f.lists = append(f.lists, l)
 		}
 	}
@@ -442,6 +446,96 @@ func TestGovernmentAmendmentBeforeThePortalAppliesIt(t *testing.T) {
 		t.Fatalf("outdated %q, want only the traffic rules", report.Outdated)
 	}
 	f.holds(report.Outdated[0], "2026-11-30 Правительство РФ № 1622")
+}
+
+// The bank puts federal laws into the texts days after the official portal has
+// published their scans.
+func TestFederalLawsBeforeTheBankAppliesThem(t *testing.T) {
+	t.Parallel()
+	const (
+		first, second, land = "http://portal/#hash=n1", "http://portal/#hash=n2", "http://portal/#hash=zk"
+		intro, tourism      = "http://portal/#hash=137", "http://portal/#hash=132"
+		folder              = "Россия/Свежие поправки/2026-12-28 Федеральный закон № "
+		gazette             = " (Собрание законодательства Российской Федерации, 2001, № 44, ст. 4148) дополнить словами «Федеральным законом от 24 ноября 1996 года № 132-ФЗ»:"
+	)
+	const list = `## Россия
+### Кодексы
+- **Налоговый кодекс, часть первая:** [открыть](` + first + `)
+- **Налоговый кодекс, часть вторая:** [открыть](` + second + `)
+- **Земельный кодекс:** [открыть](` + land + `)
+### Федеральные законы
+- **Ввод Земельного кодекса:** [№ 137-ФЗ от 25.10.2001](` + intro + `) О введении в действие Земельного кодекса Российской Федерации
+- **Туризм:** [№ 132-ФЗ от 24.11.1996](` + tourism + `) Об основах туристской деятельности в Российской Федерации
+`
+	f := newFixture(t)
+	f.lists = nil
+	for _, l := range laws.Lists {
+		if l.Name == "Федеральный закон" {
+			f.lists = append(f.lists, l)
+		}
+	}
+	f.now = time.Date(2026, 12, 28, 21, 0, 0, 0, time.UTC)
+	for _, address := range []string{first, second, land, intro} {
+		f.site.texts[address] = text("1", "2026-12-01", "Текст в силе.")
+	}
+	f.site.texts[tourism] = text("1", "2026-12-16", "(Дополнение с 01.09.2027 - Федеральный закон от 16.12.2026 № 410-ФЗ)") // others only mention it
+	publish := func(date, number, title string, scanned bool, paragraphs ...string) {
+		address := "https://pravo/" + number
+		f.site.published = append(f.site.published, sources.Published{Date: date, Number: number, Title: title, Address: address, Hash: number})
+		if paragraphs != nil {
+			published := text(number, "", paragraphs...)
+			published.Scanned = scanned
+			f.site.texts[address] = published
+		}
+	}
+	const several = "О внесении изменений в отдельные законодательные акты Российской Федерации"
+	changesThree := []string{
+		"Внести в Федеральный закон от 25 октября 2001 года № 137-ФЗ «О введении в действие Земельного кодекса Российской Федерации»" + gazette,
+		"Внести в части первую и вторую Налогового кодекса Российской Федерации" + gazette,
+	}
+	publish("2026-12-28", "421-ФЗ", "О внесении изменений в часть вторую Налогового кодекса Российской Федерации", true,
+		"Внести в часть вторую Налогового кодекса Российской Федерации"+gazette, "Доходы от цифровой валюты облагаются по статье 5 Земельного кодекса.")
+	publish("2026-12-28", "413-ФЗ", several, true, changesThree...)
+	publish("2026-12-28", "415-ФЗ", "О внесении изменения в статью 18 Федерального закона «О внесении изменений в Земельный кодекс Российской Федерации»", true,
+		"Внести в статью 18 Федерального закона от 8 августа 2024 года № 232-ФЗ «О внесении изменений в Земельный кодекс Российской Федерации»"+gazette)
+	publish("2026-12-16", "410-ФЗ", several, false, "Внести в Федеральный закон от 24 ноября 1996 года № 132-ФЗ «Об основах туристской деятельности»"+gazette)
+	publish("2026-12-16", "402-ФЗ", "О ратификации Протокола о внесении изменений в Договор о дружбе", true) // no need to read it
+	publish("2026-12-28", "440-ФЗ", "О внесении изменений в Земельный кодекс Российской Федерации", true)    // the site has lost its scan
+
+	report := f.fetch(list)
+	const firstFile, secondFile, introFile = "Россия/Кодексы/Налоговый кодекс, часть первая.md", "Россия/Кодексы/Налоговый кодекс, часть вторая.md", "Россия/Федеральные законы/2001-10-25 № 137-ФЗ Ввод Земельного кодекса.md"
+	if want := []string{secondFile, firstFile, introFile}; len(report.Failed) != 1 || !strings.Contains(report.Failed[0].Error, "440-ФЗ") || !reflect.DeepEqual(report.Outdated, want) {
+		t.Fatalf("failed %+v, outdated %q, want %q", report.Failed, report.Outdated, want)
+	}
+	f.holds(secondFile, folder+"413-ФЗ.md", folder+"421-ФЗ.md")
+	f.holds(folder+"421-ФЗ.md", "меняет: "+secondFile+"\n", "Доходы от цифровой валюты", "распознан со скана")
+	f.holds(folder+"415-ФЗ.md", "меняет: в папке таких актов не нашлось")
+
+	loaded := f.site.loaded
+	report = f.fetch(list)
+	if again := f.site.loaded - loaded; again != 1 || len(report.Outdated) != 3 {
+		t.Errorf("read %d texts, want only № 410-ФЗ and no scans; outdated %q", again, report.Outdated)
+	}
+	f.site.published = f.site.published[:len(f.site.published)-1]
+
+	// The bank has typed № 413-ФЗ, but put it only into two of the three acts.
+	f.now = f.now.AddDate(0, 0, 14)
+	f.site.texts[first] = text("2", "2027-01-01", "(В редакции федерального закона от 28.12.2026 № 413-ФЗ)")
+	f.site.texts[second] = text("2", "2027-01-01", "(В редакции федеральных законов от 28.12.2026 № 421-ФЗ, от 28.12.2026 № 413-ФЗ)")
+	f.site.texts["https://pravo/413-ФЗ"] = text("typed", "", changesThree...)
+	if report = f.fetch(list); !reflect.DeepEqual(report.Outdated, []string{introFile}) {
+		t.Errorf("outdated %q, want only the act that the bank has missed", report.Outdated)
+	}
+	f.holds(folder+"413-ФЗ.md", "меняет: "+introFile+"\n")
+	if strings.Contains(f.file(folder+"413-ФЗ.md"), "со скана") {
+		t.Error("the text of the bank must take the place of the scan")
+	}
+	f.now = f.now.AddDate(0, 1, 0)
+	f.fetch(list)
+	left, err := os.ReadDir(filepath.Join(f.dir, "Россия/Свежие поправки"))
+	if err != nil || len(left) != 1 || !strings.Contains(left[0].Name(), "413-ФЗ") {
+		t.Errorf("amendments left: %v, %v; want only № 413-ФЗ, others are applied or change nothing here", left, err)
+	}
 }
 
 func TestRedactionDateFromTheText(t *testing.T) {

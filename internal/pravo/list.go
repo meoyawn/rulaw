@@ -20,6 +20,7 @@ type Listed struct {
 	State   string `json:"docstate"`
 	Signed  string `json:"docpass0date"`
 	Number  string `json:"docpass0number"`
+	Image   string `json:"docimagepath"` // page of the official publication
 	Amended bool   `json:"-"`
 }
 
@@ -80,6 +81,22 @@ func (c *Client) inForce(ctx context.Context, kind int) ([]Listed, error) {
 		return nil, fmt.Errorf("the portal listed %d acts and promised %d", len(all), total)
 	}
 	return slices.DeleteFunc(all, func(a Listed) bool { return a.State == future }), nil
+}
+
+// Recent returns the newest acts of a kind that are in force or will be: the
+// number of the official publication to the hash.
+func (c *Client) Recent(ctx context.Context, kind int) (map[string]string, error) {
+	acts, _, err := c.slow().page(ctx, kind, 1)
+	if err != nil {
+		return nil, fmt.Errorf("recent acts of kind %d: %w", kind, err)
+	}
+	hashes := map[string]string{}
+	for _, a := range acts {
+		if number := publication.FindStringSubmatch(a.Image); number != nil {
+			hashes[number[1]] = a.Hash
+		}
+	}
+	return hashes, nil
 }
 
 func (c *Client) page(ctx context.Context, kind, number int) ([]Listed, int, error) {

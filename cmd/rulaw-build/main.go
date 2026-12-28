@@ -42,10 +42,12 @@ fetch
   official source for the text in force and writes changed texts to laws/ as
   Markdown. The folder holds only texts in force, git keeps the replaced ones.
   A line "Подряд" in SOURCES.md stands for every lasting act of an official
-  list, so new acts appear and repealed ones go on their own. Then compares regional
+  list, so new acts appear and repealed ones go on their own. Then compares the
   texts with the official lists of new acts: amendments that a source has not
   applied yet are saved to "Свежие поправки", and the outdated texts get a
-  warning in their header.
+  warning in their header. Acts of the last days are published as scans; they
+  are recognised on this Mac, about a second a page, and once the source has
+  the text, it takes the place of the scan.
   Prints JSON: added, updated, unchanged, removed (deleted acts: they left
   SOURCES.md or an official list, or are no longer in force), failed
   (such acts keep their previous text, exit code 1), outdated (texts with known

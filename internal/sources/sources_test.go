@@ -103,6 +103,55 @@ func TestPortalTextWithoutContents(t *testing.T) {
 	}
 }
 
+func TestActWhoseTextThePortalHasNotTyped(t *testing.T) {
+	t.Parallel()
+	const (
+		address = "http://actual.pravo.gov.ru/content/content.html#hash=ab&ttl=1"
+		file    = "http://publication.pravo.gov.ru/file/pdf?eoNumber=0001202612280020"
+	)
+	site := func(status, caption, text string) *sources.Client {
+		return client(t, map[string]string{
+			"/redactions/":              `{"redactions":[{"redid":9,"reddate":"20261228","redstatus":"` + status + `","statename":"Действует без изменений","redinitial":true,"redcaption":"` + caption + `"}]}`,
+			"/card/":                    `{"docimagepath":"http://publication.pravo.gov.ru/Document/View/0001202612280020"}`,
+			"eoNumber=0001202612280020": `<p>Статья 1. Арктика</p>`,
+			"/redtext":                  `{"redtext":"<p>` + text + `</p>"}`,
+		})
+	}
+	waiting := site("актуальная", " исходная, актуальная (текст  не готов)", "Подготовка текста редакции")
+	typed := site("актуальная", " исходная, актуальная", "Статья 1. Арктическая зона")
+	mislabeled := site("актуальная", " исходная, актуальная (текст  не готов)", "Статья 1. Арктическая зона") // so are hundreds of old acts
+	future := site("не вступившая", " исходная, вступает в силу 01.09.2027", "Статья 1. Арктическая зона")
+	listed := func(c *sources.Client, have string) (*sources.Text, error) { return c.Load(t.Context(), address, have) }
+	published := func(c *sources.Client, have string) (*sources.Text, error) {
+		return c.Publication(t.Context(), sources.Published{Address: file, Hash: "ab"}, have)
+	}
+	for name, test := range map[string]struct {
+		load  func(*sources.Client, string) (*sources.Text, error)
+		ready *sources.Client
+	}{
+		"act of a list":            {listed, typed},
+		"mislabeled act":           {listed, mislabeled},
+		"publication":              {published, typed},
+		"mislabeled publication":   {published, mislabeled},
+		"publication not in force": {published, future},
+	} {
+		scan, err := test.load(waiting, "")
+		if err != nil || scan.Document.Markdown() != "###### Статья 1. Арктика\n" {
+			t.Errorf("%s: %+v, %v, want the official file", name, scan, err)
+			continue
+		}
+		if again, err := test.load(waiting, scan.Key); again != nil || err != nil {
+			t.Errorf("%s: the file is read again: %+v, %v", name, again, err)
+		}
+		if text, err := test.load(test.ready, scan.Key); err != nil || text == nil || text.Document.Markdown() != "###### Статья 1. Арктическая зона\n" {
+			t.Errorf("%s: %+v, %v, want the text of the portal instead of the file", name, text, err)
+		}
+	}
+	if text, err := listed(future, ""); err == nil {
+		t.Errorf("an act that is not in force is taken for a current one: %+v", text)
+	}
+}
+
 func TestOfficeFilesAndCourtPages(t *testing.T) {
 	t.Parallel()
 	c := client(t, map[string]string{
@@ -138,6 +187,7 @@ func TestPublicationLists(t *testing.T) {
 		"month=2026-12&page=1": `<div class="documents-page-item"><p class="law-name"> 98-ЗРТ от 25.12.2026 </p><p>О &laquo;фермах&raquo;</p><a href="/file/gossov/docs/law_1.pdf"></a><a href="/file/gossov/docs/law_2.docx"></a></div>`,
 		"month=2026":           `<p>Ничего не найдено</p>`,
 		"Index=1":              `{"pagesTotalCount":2,"items":[{"eoNumber":"0001","publishDateShort":"2026-12-16T00:00:00","number":"410-ФЗ","name":"\"О туризме\""},{"eoNumber":"0002","publishDateShort":"2026-01-01T00:00:00","number":"1-ФЗ","name":"О старом"}]}`,
+		"attrsearch":           `{"docscount":1,"docs":[{"dochash":"ab","docstate":"Не вступил в силу","docpass0date":"20261216","docimagepath":"http://publication.pravo.gov.ru/Document/View/0001"}]}`,
 	})
 	regional, err := c.PublishedSince(t.Context(), "https://pravo.tatarstan.ru/kazan/duma", "2026-12-01", "2026-12-27")
 	if want := []sources.Published{
@@ -151,7 +201,7 @@ func TestPublicationLists(t *testing.T) {
 		t.Errorf("council %+v, %v", council, err)
 	}
 	federal, err := c.PublishedSince(t.Context(), sources.FederalLaws, "2026-12-01", "2026-12-27")
-	if want := []sources.Published{{Date: "2026-12-16", Number: "410-ФЗ", Title: "О туризме", Address: "http://publication.pravo.gov.ru/file/pdf?eoNumber=0001"}}; err != nil || !reflect.DeepEqual(federal, want) {
+	if want := []sources.Published{{Date: "2026-12-16", Number: "410-ФЗ", Title: "О туризме", Address: "http://publication.pravo.gov.ru/file/pdf?eoNumber=0001", Hash: "ab"}}; err != nil || !reflect.DeepEqual(federal, want) {
 		t.Errorf("federal %+v, %v", federal, err)
 	}
 }

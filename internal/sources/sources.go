@@ -57,6 +57,8 @@ func (c *Client) Load(ctx context.Context, address, have string) (*Text, error) 
 	switch {
 	case u.Host == "actual.pravo.gov.ru":
 		return c.portal(ctx, u, have)
+	case strings.HasPrefix(address, publication):
+		return c.official(ctx, u, have)
 	case strings.HasPrefix(u.Path, "/proxy/ips"):
 		return c.bank(ctx, u, have)
 	case u.Host == "www.vsrf.ru":
@@ -77,6 +79,23 @@ func (c *Client) portal(ctx context.Context, u *url.URL, have string) (*Text, er
 	if err != nil {
 		return nil, err
 	}
+	t, err := c.typed(ctx, redaction, have)
+	if !errors.Is(err, pravo.ErrNotTyped) {
+		return t, err
+	}
+	number, err := c.Portal.Publication(ctx, fragment.Get("hash"))
+	if err != nil {
+		return nil, err
+	}
+	t, err = c.Load(ctx, publication+number, have)
+	if t != nil {
+		t.Date, t.State = redaction.Date, redaction.State
+	}
+	return t, err
+}
+
+// typed reads the portal's own text of a redaction.
+func (c *Client) typed(ctx context.Context, redaction pravo.Redaction, have string) (*Text, error) {
 	t := &Text{Key: strconv.FormatInt(redaction.ID, 10), Date: redaction.Date, Next: redaction.Next, State: redaction.State}
 	if t.Key == have {
 		return nil, nil

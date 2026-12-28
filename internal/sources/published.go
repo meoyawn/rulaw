@@ -3,6 +3,7 @@ package sources
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"net/url"
@@ -13,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
+
+	"github.com/meoyawn/rulaw/internal/pravo"
 )
 
 // Published is an entry of an official publication list.
@@ -21,6 +24,7 @@ type Published struct {
 	Number  string
 	Title   string
 	Address string // of the PDF
+	Hash    string // of the act on actual.pravo.gov.ru; empty until the portal lists it
 }
 
 const (
@@ -37,12 +41,19 @@ var (
 
 // Lists of the federal portal of official publication, by type of document.
 const (
-	portalList  = "http://publication.pravo.gov.ru/api/Documents?DocumentTypes="
-	FederalLaws = portalList + "82a8bf1c-3bc7-47ed-827f-7affd43a7f27"
+	portalList         = "http://publication.pravo.gov.ru/api/Documents?DocumentTypes="
+	FederalLaws        = portalList + "82a8bf1c-3bc7-47ed-827f-7affd43a7f27"
+	ConstitutionalLaws = portalList + "93273da3-3133-4acf-96c2-4adc1ae70e19"
 	// Resolutions of the federal Government. Without the block the portal adds
 	// those of all regions.
 	Government = portalList + "fd5a8766-f6fd-4ac2-8fd9-66f414d314ac&block=government"
 )
+
+// kinds are the same types in the lists of actual.pravo.gov.ru.
+var kinds = map[string]int{FederalLaws: 107, ConstitutionalLaws: 108, Government: 50}
+
+// publication with a number is the official file of an act, usually a scan.
+const publication = "http://publication.pravo.gov.ru/file/pdf?eoNumber="
 
 // PublishedSince lists new acts of an official list from a date to today.
 func (c *Client) PublishedSince(ctx context.Context, list, since, today string) ([]Published, error) {
@@ -162,7 +173,7 @@ func (c *Client) scanPages(ctx context.Context, section string, queries []string
 				if err != nil {
 					return err
 				}
-				pages[i] = append(pages[i], Published{date[3] + "-" + date[2] + "-" + date[1], clean(title[1]), strings.Trim(clean(title[2]), "| "), location.String()})
+				pages[i] = append(pages[i], Published{date[3] + "-" + date[2] + "-" + date[1], clean(title[1]), strings.Trim(clean(title[2]), "| "), location.String(), ""})
 			}
 			return nil
 		})
@@ -221,7 +232,7 @@ func (c *Client) councilLaws(ctx context.Context, since, today string) ([]Publis
 				if err != nil {
 					return nil, err
 				}
-				p := Published{name[4] + "-" + name[3] + "-" + name[2], name[1], clean(name[5]), location.String()}
+				p := Published{name[4] + "-" + name[3] + "-" + name[2], name[1], clean(name[5]), location.String(), ""}
 				if seen[p.Address] {
 					continue
 				}
@@ -243,6 +254,10 @@ func (c *Client) councilLaws(ctx context.Context, since, today string) ([]Publis
 
 // federal lists federal acts published since a date, newest first.
 func (c *Client) federal(ctx context.Context, list, since string) ([]Published, error) {
+	hashes, err := c.Portal.Recent(ctx, kinds[list])
+	if err != nil {
+		return nil, err
+	}
 	var all []Published
 	for page := 1; page <= maxPages; page++ {
 		content, err := c.get(ctx, list+"&PageSize=200&Index="+strconv.Itoa(page))
@@ -269,13 +284,43 @@ func (c *Client) federal(ctx context.Context, list, since string) ([]Published, 
 			if date < since {
 				return all, nil
 			}
-			all = append(all, Published{date, item.Number, strings.Trim(clean(item.Name), `"« »`), "http://publication.pravo.gov.ru/file/pdf?eoNumber=" + item.ID})
+			all = append(all, Published{date, item.Number, strings.Trim(clean(item.Name), `"« »`), publication + item.ID, hashes[item.ID]})
 		}
 		if page >= reply.Pages {
 			break
 		}
 	}
 	return all, nil
+}
+
+// Publication returns the text of a published act: the portal's own one or,
+// until it is ready, the official file, which is usually a scan.
+func (c *Client) Publication(ctx context.Context, p Published, have string) (*Text, error) {
+	if p.Hash == "" {
+		return c.Load(ctx, p.Address, have)
+	}
+	original, err := c.Portal.Original(ctx, p.Hash)
+	if err != nil {
+		return nil, err
+	}
+	t, err := c.typed(ctx, original, have)
+	if errors.Is(err, pravo.ErrNotTyped) {
+		return c.Load(ctx, p.Address, have)
+	}
+	return t, err
+}
+
+// official reads the file of a publication, which never changes.
+func (c *Client) official(ctx context.Context, u *url.URL, have string) (*Text, error) {
+	if u.String() == have {
+		return nil, nil
+	}
+	t, err := c.file(ctx, u, "")
+	if err != nil {
+		return nil, err
+	}
+	t.Key = u.String()
+	return t, nil
 }
 
 // Codes returns the portal's official list of codes: hash to title.
