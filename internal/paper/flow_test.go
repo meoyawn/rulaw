@@ -50,3 +50,14 @@ func TestGarbledTextLayer(t *testing.T) {
 		}
 	}
 }
+
+func TestDigitInLawNumbersOfScans(t *testing.T) {
+	t.Parallel()
+	lines, err := parse("0\t0\t0\t1\t0.01\tscan\tзаконы № 150-Ф3, № 6-ФК3 и № 35-ФЗ, ст. 3\n0\t0\t0\t1\t0.01\ttext\t№ 150-Ф3\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scan, text := lines[0].Text, lines[1].Text; scan != "законы № 150-ФЗ, № 6-ФКЗ и № 35-ФЗ, ст. 3" || text != "№ 150-Ф3" {
+		t.Errorf("scan %q, text %q", scan, text)
+	}
+}

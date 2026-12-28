@@ -36,6 +36,7 @@ type Redaction struct {
 	Date     string // YYYY-MM-DD
 	Next     string // date of the nearest future redaction, if the portal has one
 	Contents bool   // the portal has finished the table of contents
+	Initial  bool   // the act as it was published, without amendments
 	State    string // what the portal says instead of "Действует", when the act is no longer in force
 }
 
@@ -86,7 +87,7 @@ func (r redaction) export(hash string) (Redaction, error) {
 	if err != nil {
 		return Redaction{}, fmt.Errorf("redaction %d of %s: %w", r.ID, hash, err)
 	}
-	exported := Redaction{ID: r.ID, Date: date, Contents: r.Complete}
+	exported := Redaction{ID: r.ID, Date: date, Contents: r.Complete, Initial: r.Initial}
 	if !strings.HasPrefix(r.State, "Действует") {
 		exported.State = r.State
 	}

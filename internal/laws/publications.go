@@ -74,11 +74,13 @@ var (
 	// Changes of maps, single plots and treaties do not touch any text.
 	elsewhere = regexp.MustCompile(`(?i)^о ратификации|в части (?:изменения )?(?:границ|установления границ)|проект(?:а|у)? (?:планировки|межевания)|о переводе земельн`)
 	// Yearly budgets change every month and have hundreds of scanned pages.
-	budgets = regexp.MustCompile(`(?i)о (?:федеральном )?бюджете .*на \d{4} год`)
-	routine = regexp.MustCompile(`(?i)бюджет|о переводе земельн|нормативов финансового обеспечения|коэффициента, отражающего|о ратификации|о денонсации|о прекращении действия|страховых тарифах|ожидаемом периоде|о плане работы|об установлении границ|публичных слушаний|протест|прогнозном плане|о назначении|об избрании|о присвоении|о награждении|об упразднении|о создании .*суд|об отчете|о протоколе`)
-	refers  = regexp.MustCompile(`от\s+(\d{1,2}\s+[а-я]+\s+\d{4}|\d{2}\.\d{2}\.\d{4})\s*(?:года|г\.)?\s*(?:№|N)\s*([0-9А-ЯA-Zа-я/\x{2010}-\x{2013}-]*[0-9А-ЯA-Zа-я])`)
-	changes = regexp.MustCompile(`(?i)внести|следующ(?:ие|ее) изменени|утративш|приостановить`)
-	gazette = regexp.MustCompile(`(?i)собрани\p{L}+ законодательства|ведомост\p{L}+ съезда`)
+	budgets  = regexp.MustCompile(`(?i)о (?:федеральном )?бюджете .*на \d{4} год`)
+	routine  = regexp.MustCompile(`(?i)бюджет|о переводе земельн|нормативов финансового обеспечения|коэффициента, отражающего|о ратификации|о денонсации|о прекращении действия|страховых тарифах|ожидаемом периоде|о плане работы|об установлении границ|публичных слушаний|протест|прогнозном плане|о назначении|об избрании|о присвоении|о награждении|об упразднении|о создании .*суд|об отчете|о протоколе`)
+	refers   = regexp.MustCompile(`от\s+(\d{1,2}\s+[а-я]+\s+\d{4}|\d{2}\.\d{2}\.\d{4})\s*(?:года|г\.)?\s*(?:№|N)\s*([0-9А-ЯA-Zа-я/\x{2010}-\x{2013}-]*[0-9А-ЯA-Zа-я])`)
+	changes  = regexp.MustCompile(`(?i)внести|следующ(?:ие|ее) изменени|утративш|приостановить`)
+	gazette  = regexp.MustCompile(`(?i)собрани\p{L}+ законодательства|ведомост\p{L}+ съезда`)
+	complete = regexp.MustCompile(`[.;:]\s*$`)
+	letters  = regexp.MustCompile(`\p{L}`)
 	// An act that is changed may itself be called "О внесении изменений в …".
 	nested = regexp.MustCompile(`(?i)["«“„]\s*о внесении изменени`)
 	quoted = regexp.MustCompile(`["«“„][^"»”“]*["»”“]`)
@@ -326,16 +328,28 @@ func targetsByName(title string, acts map[string]Act) (found []string) {
 // changed finds acts that the text of an amendment changes, and tells whether
 // the text names them clearly.
 func (l List) changed(d act.Document, acts map[string]Act) (found []string, decided bool) {
+	broken := "" // a sentence that a page break has split; page numbers may stand in between
 	for _, b := range d.Blocks {
-		for rest := b.Text; l.Gazette; {
+		rest, own := broken+b.Text, len(broken) // own is where this paragraph starts
+		cited := false
+		for l.Gazette {
 			at := gazette.FindStringIndex(rest)
 			if at == nil {
 				break
 			}
-			codes := codesIn(rest[:at[0]], acts)
-			found = append(append(found, codes...), targetsIn(rest[:at[0]], acts)...)
-			decided = decided || len(codes) > 0 || refers.MatchString(rest[:at[0]])
-			rest = rest[at[1]:]
+			before := rest[:at[0]]
+			if own < at[0] && refers.MatchString(rest[own:at[0]]) {
+				before = rest[own:at[0]]
+			}
+			codes := codesIn(before, acts)
+			found = append(append(found, codes...), targetsIn(before, acts)...)
+			decided = decided || len(codes) > 0 || refers.MatchString(before)
+			rest, own, cited = rest[at[1]:], 0, true
+		}
+		if cited || b.Level > 0 || complete.MatchString(b.Text) {
+			broken = ""
+		} else if letters.MatchString(b.Text) {
+			broken += b.Text + " "
 		}
 		if !l.Gazette && changes.MatchString(b.Text) {
 			found = append(found, targetsIn(b.Text, acts)...)

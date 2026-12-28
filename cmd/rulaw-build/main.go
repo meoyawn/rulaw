@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path"
 	"sync"
 	"syscall"
 	"time"
@@ -174,49 +175,68 @@ func fetch(ctx context.Context, project string, force bool, stderr io.Writer) (l
 		Portal: &pravo.Client{Web: client, BaseURL: pravo.DefaultBaseURL, CodesPage: pravo.DefaultCodesPage},
 		Now:    time.Now,
 	}
-	listed, err := officialLists(ctx, source, acts.Kinds, stderr)
-	if err != nil { // acts of a list that is not known must not be deleted
+	listed, problems, err := officialLists(ctx, source, acts.Kinds, stderr)
+	if err != nil {
 		return laws.Report{}, fmt.Errorf("%w, nothing is changed", err)
 	}
+	folder := &laws.Folder{Dir: home.Laws(project), Source: source, Lists: laws.Lists, Progress: stderr, Now: time.Now}
+	var unread []laws.Failure
 	for i, kind := range acts.Kinds {
+		if problems[i] != nil {
+			name := path.Join(kind.Level, kind.Folder)
+			folder.Unread = append(folder.Unread, name)
+			unread = append(unread, laws.Failure{Topic: name, Address: kind.Address, Error: "the official list: " + problems[i].Error(), Kept: true})
+			continue
+		}
 		if err := acts.Expand(kind, listed[i]); err != nil {
 			return laws.Report{}, err
 		}
 	}
-	folder := &laws.Folder{Dir: home.Laws(project), Source: source, Lists: laws.Lists, Progress: stderr, Now: time.Now}
-	return folder.Fetch(ctx, acts.Acts, force)
+	report, err := folder.Fetch(ctx, acts.Acts, force)
+	report.Failed = append(unread, report.Failed...)
+	return report, err
 }
 
+// listPatience is enough for the longest list on a usual day. One slow site
+// must not hold up the laws of all the others.
+const listPatience = 5 * time.Minute
+
 // officialLists reads the lists of different sites at once and those of one
-// site in turn: each of them takes the site minutes.
-func officialLists(ctx context.Context, source *sources.Client, kinds []catalog.Kind, stderr io.Writer) ([][]catalog.Listed, error) {
+// site in turn: each of them takes the site minutes. The second result tells
+// why a list could not be read.
+func officialLists(ctx context.Context, source *sources.Client, kinds []catalog.Kind, stderr io.Writer) ([][]catalog.Listed, []error, error) {
 	bySite := map[string][]int{}
 	for i, kind := range kinds {
 		u, err := url.Parse(kind.Address)
 		if err != nil {
-			return nil, fmt.Errorf("address of %s: %w", kind.Folder, err)
+			return nil, nil, fmt.Errorf("address of %s: %w", kind.Folder, err)
 		}
 		bySite[u.Host] = append(bySite[u.Host], i)
 	}
-	lists := make([][]catalog.Listed, len(kinds))
+	lists, problems := make([][]catalog.Listed, len(kinds)), make([]error, len(kinds))
 	var progress sync.Mutex
-	sites, ctx := errgroup.WithContext(ctx)
+	var sites errgroup.Group
 	for _, site := range bySite {
 		sites.Go(func() error {
 			for _, i := range site {
-				listed, err := source.Listed(ctx, kinds[i].Address)
-				if err != nil {
-					return fmt.Errorf("%s: %w", kinds[i].Folder, err)
+				patient, cancel := context.WithTimeout(ctx, listPatience)
+				lists[i], problems[i] = source.Listed(patient, kinds[i].Address)
+				cancel()
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
-				lists[i] = listed
 				progress.Lock()
-				_, _ = fmt.Fprintf(stderr, "%s: %d acts in the official list\n", kinds[i].Folder, len(listed))
+				if problems[i] != nil {
+					_, _ = fmt.Fprintf(stderr, "%s: no official list, its acts stay as they are: %v\n", kinds[i].Folder, problems[i])
+				} else {
+					_, _ = fmt.Fprintf(stderr, "%s: %d acts in the official list\n", kinds[i].Folder, len(lists[i]))
+				}
 				progress.Unlock()
 			}
 			return nil
 		})
 	}
-	return lists, sites.Wait()
+	return lists, problems, sites.Wait()
 }
 
 func print(stdout io.Writer, report any) error {

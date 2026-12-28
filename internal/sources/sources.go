@@ -80,7 +80,7 @@ func (c *Client) portal(ctx context.Context, u *url.URL, have string) (*Text, er
 		return nil, err
 	}
 	t, err := c.typed(ctx, redaction, have)
-	if !errors.Is(err, pravo.ErrNotTyped) {
+	if !errors.Is(err, pravo.ErrNotTyped) || !redaction.Initial { // the published file lacks later amendments
 		return t, err
 	}
 	number, err := c.Portal.Publication(ctx, fragment.Get("hash"))
@@ -236,7 +236,7 @@ func (c *Client) file(ctx context.Context, u *url.URL, have string) (*Text, erro
 		return nil, err
 	}
 	if extension == ".pdf" {
-		lines, err := paper.Read(name)
+		lines, err := readPaper(ctx, name)
 		if err != nil {
 			return nil, fmt.Errorf("read %s: %w", u, err)
 		}
@@ -249,6 +249,26 @@ func (c *Client) file(ctx context.Context, u *url.URL, have string) (*Text, erro
 	}
 	t.Document, err = act.ReadHTML(string(page))
 	return t, err
+}
+
+// readPaper does not wait for the recognition of a long scan, which cannot be
+// interrupted, once ctx is done.
+func readPaper(ctx context.Context, name string) ([]paper.Line, error) {
+	type result struct {
+		lines []paper.Line
+		err   error
+	}
+	read := make(chan result, 1)
+	go func() {
+		lines, err := paper.Read(name)
+		read <- result{lines, err}
+	}()
+	select {
+	case r := <-read:
+		return r.lines, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // fill sets the document from lines of a PDF.

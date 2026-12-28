@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -84,7 +85,8 @@ type Source interface {
 type Folder struct {
 	Dir      string
 	Source   Source
-	Lists    []List // official lists of new acts
+	Lists    []List   // official lists of new acts
+	Unread   []string // folders whose official list is not known now: their acts stay as they are
 	Progress io.Writer
 	Now      func() time.Time
 }
@@ -410,7 +412,7 @@ func (f *Folder) dropUnlisted(entries []catalog.Entry, manifest *Manifest, repor
 		listed[e.Addresses[0]] = true
 	}
 	for address, a := range manifest.Acts {
-		if listed[address] {
+		if listed[address] || slices.Contains(f.Unread, path.Dir(a.Path)) {
 			continue
 		}
 		if err := f.remove(a.Path); err != nil {

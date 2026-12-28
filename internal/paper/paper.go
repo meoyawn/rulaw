@@ -81,6 +81,10 @@ func Garbled(lines []Line) bool {
 	return bad*100 > all*4
 }
 
+// lawNumber finds "№ 150-Ф3": in 86 laws of December 2026 four numbers of ten
+// were recognized with the digit three instead of the letter.
+var lawNumber = regexp.MustCompile(`(\d\s?-\s?ФК?)3`)
+
 func parse(out string) ([]Line, error) {
 	var lines []Line
 	for row := range strings.Lines(out) {
@@ -96,7 +100,11 @@ func parse(out string) ([]Line, error) {
 			}
 			numbers[i] = n
 		}
-		lines = append(lines, Line{int(numbers[0]), numbers[1], numbers[2], numbers[3], numbers[4], fields[5] == "scan", fields[6]})
+		scanned, text := fields[5] == "scan", fields[6]
+		if scanned {
+			text = lawNumber.ReplaceAllString(text, "${1}З")
+		}
+		lines = append(lines, Line{int(numbers[0]), numbers[1], numbers[2], numbers[3], numbers[4], scanned, text})
 	}
 	return lines, nil
 }

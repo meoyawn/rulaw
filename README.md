@@ -52,13 +52,13 @@ Embeddings cover only the codes so far. The rest, about 515,000 fragments at 2.9
 
 ## How it is built
 
-- **Knows when a text is stale.** Official consolidated texts lag behind by weeks or months. Every update compares them with the official lists of new acts, saves the missing amendment in the same folder tree and puts a warning in the header of the outdated text. Today 87 documents carry one.
-- **Fails closed.** An incomplete list stops the update, and a text that suddenly lost 40% of its length does not replace the old one. Otherwise a bad reply from a server would quietly delete laws.
+- **Knows when a text is stale.** Official consolidated texts lag behind by weeks or months. Every update compares them with the official lists of new acts, saves the missing amendment as text in the same folder tree and puts a warning in the header of the outdated text. On 29 December 2026, a day after about 80 amending laws came out at once, 183 documents carry one.
+- **Fails closed.** Without a complete official list no act of that kind is touched, and a text that suddenly lost 40% of its length does not replace the old one. Otherwise a bad reply from a server would quietly delete laws.
 - **Copes with real sources.** The state portal drops up to half of requests; the state bank fails on far pages, so it is read year by year. Text is always preferred to a scan, and macOS OCR is the last resort. See [`internal/sources`](internal/sources).
 - **Splits by structure.** Articles are cut along their own parts, and each fragment carries its code, chapter and title. Article 158¹ is indexed as 158.1, not 1581. See [`internal/act`](internal/act).
 - **Searches vectors inside SQLite.** [vec1](https://sqlite.org/vec1), the extension by the SQLite authors, compares one bit per number and then ranks 1,600 candidates exactly. On 24,328 fragments that takes 13 ms instead of 120 for a full scan and returns 99.9% of the same top 200. The scores on the 50 questions above did not change. See [`internal/vec1`](internal/vec1).
 - **Runs the model in-process.** Giga-Embeddings 3B goes through `llama.cpp` and cgo on the GPU. A semantic search takes about 1 s including loading the model, then frees the memory. See [`internal/embed`](internal/embed).
-- **Recomputes only what changed.** An update with no news takes 10 minutes for the texts and 1 second for the index.
+- **Recomputes only what changed.** An update takes 10 to 20 minutes, mostly waiting for the sites, and the index 1 second when no code has changed.
 - **Checks its own benchmark.** Each question stores a quote from the right article, so a changed law breaks the evaluation instead of silently spoiling it.
 
 ## Limits
@@ -92,7 +92,7 @@ go run ./eval/corpus
 ## Update the laws
 
 ```sh
-caffeinate -i ./bin/rulaw-build fetch       # texts from the official sites, about 10 minutes
+caffeinate -i ./bin/rulaw-build fetch       # texts from the official sites, 10 to 20 minutes
 ./bin/rulaw-build index                     # search base, only the articles that changed
 git add laws && git commit -m "Update laws" # git is the only place that keeps the old texts
 ```
@@ -115,7 +115,7 @@ Add `--no-vectors` to `index` if you have not downloaded the model. `caffeinate`
 | `new` | published laws that [SOURCES.md](SOURCES.md) lacks | add a line for those you need |
 | `repealed` | acts with their own line in SOURCES.md that are no longer in force | move the line to the section «Не скачивается» |
 
-If an official list arrives incomplete, `fetch` stops and changes nothing. The [manual](README.ru.md#как-обновлять) has the details.
+If a site does not deliver its official list within 5 minutes, its documents stay as they are, `failed` says so, and the rest is updated. The [manual](README.ru.md#как-обновлять) has the details.
 
 ## License
 

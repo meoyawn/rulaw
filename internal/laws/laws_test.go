@@ -92,11 +92,12 @@ func text(key, date string, paragraphs ...string) sources.Text {
 }
 
 type fixture struct {
-	t     *testing.T
-	site  *site
-	dir   string
-	now   time.Time
-	lists []laws.List
+	t      *testing.T
+	site   *site
+	dir    string
+	now    time.Time
+	lists  []laws.List
+	unread []string
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -108,7 +109,7 @@ func newFixture(t *testing.T) *fixture {
 		},
 		codes: map[string]string{"ab": "Семейный кодекс"},
 	}, t.TempDir(), time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC),
-		[]laws.List{{Address: list, Level: catalog.Tatarstan, Name: "Закон Республики Татарстан", Read: true, ReportNew: true}}}
+		[]laws.List{{Address: list, Level: catalog.Tatarstan, Name: "Закон Республики Татарстан", Read: true, ReportNew: true}}, nil}
 }
 
 func (f *fixture) fetch(markdown string) laws.Report {
@@ -124,7 +125,7 @@ func (f *fixture) fetchActs(entries []catalog.Entry) laws.Report {
 	f.t.Helper()
 	folder := laws.Folder{
 		Dir: f.dir, Source: f.site, Progress: io.Discard, Now: func() time.Time { return f.now },
-		Lists: f.lists,
+		Lists: f.lists, Unread: f.unread,
 	}
 	report, err := folder.Fetch(f.t.Context(), entries, false)
 	if err != nil {
@@ -281,6 +282,7 @@ func TestRepealedActOfAnOfficialListIsNotKept(t *testing.T) {
 	repealed := text("1", "2025-01-10", "Прежний порядок.")
 	repealed.State = "Утратил силу - Постановление от 01.02.2026 г. № 5"
 	f.site.texts[stale] = repealed
+	own := entries.Acts
 	if err := entries.Expand(catalog.Kind{Level: catalog.Tatarstan, Folder: "Постановления"}, []catalog.Listed{
 		{Address: order, Number: "1", Signed: "2025-01-10", Title: "О справках"},
 		{Address: stale, Number: "2", Signed: "2025-01-10", Title: "О прежнем порядке"},
@@ -291,6 +293,13 @@ func TestRepealedActOfAnOfficialListIsNotKept(t *testing.T) {
 	if report := f.fetchActs(entries.Acts); report.Total != 4 || len(report.Failed) != 0 {
 		t.Errorf("got %+v, want four acts without the repealed one", report)
 	}
+	f.holds(file, "Порядок выдачи справок.")
+
+	f.unread = []string{"Татарстан/Постановления"} // the site with the list is down
+	if report := f.fetchActs(own); len(report.Removed) != 0 || report.Total != 4 {
+		t.Errorf("got %+v, want all acts kept while their list is not known", report)
+	}
+	f.unread = nil
 	f.holds(file, "Порядок выдачи справок.")
 
 	gone := text("2", "2026-02-01", "Порядок выдачи справок.")
@@ -490,8 +499,9 @@ func TestFederalLawsBeforeTheBankAppliesThem(t *testing.T) {
 	}
 	const several = "О внесении изменений в отдельные законодательные акты Российской Федерации"
 	changesThree := []string{
-		"Внести в Федеральный закон от 25 октября 2001 года № 137-ФЗ «О введении в действие Земельного кодекса Российской Федерации»" + gazette,
-		"Внести в части первую и вторую Налогового кодекса Российской Федерации" + gazette,
+		"Внести в Федеральный закон от 25 октября 2001 года № 137-ФЗ «О введении в действие Земельного", "2 100088 71090 2", // a page break
+		"кодекса Российской Федерации»" + gazette,
+		"Внести в части первую и вторую Налогового кодекса Российской Федерации (Собрание", "законодательства Российской Федерации, 2000, № 32, ст. 3340):",
 	}
 	publish("2026-12-28", "421-ФЗ", "О внесении изменений в часть вторую Налогового кодекса Российской Федерации", true,
 		"Внести в часть вторую Налогового кодекса Российской Федерации"+gazette, "Доходы от цифровой валюты облагаются по статье 5 Земельного кодекса.")

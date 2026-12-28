@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -111,7 +112,7 @@ func TestActWhoseTextThePortalHasNotTyped(t *testing.T) {
 	)
 	site := func(status, caption, text string) *sources.Client {
 		return client(t, map[string]string{
-			"/redactions/":              `{"redactions":[{"redid":9,"reddate":"20261228","redstatus":"` + status + `","statename":"Действует без изменений","redinitial":true,"redcaption":"` + caption + `"}]}`,
+			"/redactions/":              `{"redactions":[{"redid":9,"reddate":"20261228","redstatus":"` + status + `","statename":"Действует без изменений","redinitial":` + strconv.FormatBool(strings.Contains(caption, "исходная")) + `,"redcaption":"` + caption + `"}]}`,
 			"/card/":                    `{"docimagepath":"http://publication.pravo.gov.ru/Document/View/0001202612280020"}`,
 			"eoNumber=0001202612280020": `<p>Статья 1. Арктика</p>`,
 			"/redtext":                  `{"redtext":"<p>` + text + `</p>"}`,
@@ -146,6 +147,10 @@ func TestActWhoseTextThePortalHasNotTyped(t *testing.T) {
 		if text, err := test.load(test.ready, scan.Key); err != nil || text == nil || text.Document.Markdown() != "###### Статья 1. Арктическая зона\n" {
 			t.Errorf("%s: %+v, %v, want the text of the portal instead of the file", name, text, err)
 		}
+	}
+	amended := site("актуальная", " с 29.12.2026, актуальная (текст  не готов)", "Подготовка текста редакции")
+	if text, err := listed(amended, "old text"); err == nil {
+		t.Errorf("the original file replaces the text of an amended act: %+v", text)
 	}
 	if text, err := listed(future, ""); err == nil {
 		t.Errorf("an act that is not in force is taken for a current one: %+v", text)
