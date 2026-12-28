@@ -76,8 +76,8 @@ The programs need a Mac with Apple Silicon, Go 1.27 and Xcode Command Line Tools
 ```sh
 go build -o bin/ ./cmd/...
 ./bin/rulaw-build index --no-vectors
-./bin/rulaw search --mode words "возмещение вреда имуществу гражданина"
-./bin/rulaw get "ГК 1064"
+./bin/rulaw search --mode words "задержка заработной платы приостановить работу"
+./bin/rulaw get "ТК 142"
 ```
 
 Search by meaning also needs a 3.4 GB model and about 2 h 20 min to embed the codes, see [the manual](README.ru.md#установка).

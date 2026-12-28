@@ -94,7 +94,7 @@ go build -o bin/ ./cmd/...
 Модель (3,4 ГБ) скачивается один раз:
 
 ```sh
-cd ~/Library/Application\ Support/rulaw/models
+mkdir -p ~/Library/Application\ Support/rulaw/models && cd ~/Library/Application\ Support/rulaw/models
 curl -fLO -C - https://huggingface.co/ai-babai/giga-embeddings-0826-3b-gguf/resolve/main/giga-embeddings-0826-3b-q8_0.gguf
 shasum -a 256 giga-embeddings-0826-3b-q8_0.gguf  # 8c75a39b…96d6f9, целиком в DECISIONS.md
 ```
