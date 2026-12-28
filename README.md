@@ -48,7 +48,7 @@ Federal texts crowd out city rules: Kazan has 12 of 19 in the first 8, and 15 of
 | Embeddings | 34 | 45 | 49 | 29 |
 | Hybrid (default) | 32 | 45 | 48 | 28 |
 
-Embeddings cover only the codes so far. The rest would take over 13 hours on this laptop, and on the smaller base they could fix one question out of 119. The second table is the reason to revisit that: reordering the best fragments by meaning comes next.
+Embeddings cover only the codes so far. The rest, about 515,000 fragments at 2.9 per second, would take about two days on this laptop, and on the smaller base they could fix one question out of 119. The second table is the reason to revisit that: reordering the best fragments by meaning comes next.
 
 ## How it is built
 
