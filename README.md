@@ -89,6 +89,34 @@ go test ./...
 go run ./eval/corpus
 ```
 
+## Update the laws
+
+```sh
+caffeinate -i ./bin/rulaw-build fetch       # texts from the official sites, about 10 minutes
+./bin/rulaw-build index                     # search base, only the articles that changed
+git add laws && git commit -m "Update laws" # git is the only place that keeps the old texts
+```
+
+Add `--no-vectors` to `index` if you have not downloaded the model. `caffeinate` keeps the Mac awake, because sleep cuts the network. An interrupted run continues when you start it again.
+
+**When to run it**
+
+- Once a month.
+- Right after 1 January, 1 March and 1 September, when the largest batches of changes take effect. On 28 December 2026 the sources already listed new versions of 148 texts for 1 January 2027 and of 117 for 1 March.
+- Before you rely on a text for something important.
+
+**What `fetch` prints**
+
+| Field | Meaning | What to do |
+|---|---|---|
+| `updated`, `added`, `removed` | texts that changed, appeared or are no longer in force | nothing, `git diff` shows the changes |
+| `failed` | the source did not answer or sent a broken text, the old text stays | run `fetch` again |
+| `outdated` | the source has not applied a published amendment yet | nothing, the file carries a warning and names the amendment |
+| `new` | published laws that [SOURCES.md](SOURCES.md) lacks | add a line for those you need |
+| `repealed` | acts with their own line in SOURCES.md that are no longer in force | move the line to the section «Не скачивается» |
+
+If an official list arrives incomplete, `fetch` stops and changes nothing. The [manual](README.ru.md#как-обновлять) has the details.
+
 ## License
 
 The code is [MIT](LICENSE). `llama.cpp` and `libomp` ship with their own licenses in `internal/embed/llama/lib`, and `vec1.c` is in the public domain. The texts in `laws/` are official documents, which Russian copyright does not cover (Civil Code, article 1259, paragraph 6).
