@@ -57,8 +57,7 @@ func (l *List) Expand(kind Kind, acts []Listed) error {
 	return nil
 }
 
-// A file name has at most 255 bytes, a Cyrillic letter takes two of them, and
-// the archive adds the date of a redaction.
+// A file name has at most 255 bytes, and a Cyrillic letter takes two of them.
 const longestTopic = 80
 
 var (

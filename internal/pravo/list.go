@@ -76,7 +76,7 @@ func (c *Client) inForce(ctx context.Context, kind int) ([]Listed, error) {
 	all := slices.Concat(pages...)
 	slices.SortFunc(all, func(a, b Listed) int { return cmp.Compare(a.Hash, b.Hash) })
 	all = slices.CompactFunc(all, func(a, b Listed) bool { return a.Hash == b.Hash })
-	if len(all) != total { // an incomplete list would send acts to the archive
+	if len(all) != total { // an incomplete list would delete acts
 		return nil, fmt.Errorf("the portal listed %d acts and promised %d", len(all), total)
 	}
 	return slices.DeleteFunc(all, func(a Listed) bool { return a.State == future }), nil

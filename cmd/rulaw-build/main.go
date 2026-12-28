@@ -40,14 +40,14 @@ Usage:
 fetch
   Step 1, network only. Reads the list of acts from SOURCES.md, asks every
   official source for the text in force and writes changed texts to laws/ as
-  Markdown. The replaced redaction moves to laws/Архив. A line "Подряд" in
-  SOURCES.md stands for every lasting act of an official list, so new acts
-  appear and repealed ones move to the archive on their own. Then compares regional
+  Markdown. The folder holds only texts in force, git keeps the replaced ones.
+  A line "Подряд" in SOURCES.md stands for every lasting act of an official
+  list, so new acts appear and repealed ones go on their own. Then compares regional
   texts with the official lists of new acts: amendments that a source has not
   applied yet are saved to "Свежие поправки", and the outdated texts get a
   warning in their header.
-  Prints JSON: added, updated (with the place of the previous redaction),
-  unchanged, removed (acts that left SOURCES.md, moved to the archive), failed
+  Prints JSON: added, updated, unchanged, removed (deleted acts: they left
+  SOURCES.md or an official list, or are no longer in force), failed
   (such acts keep their previous text, exit code 1), outdated (texts with known
   later amendments), new (published acts that SOURCES.md lacks), unlisted
   (codes that left the official page http://pravo.gov.ru/codex/).
@@ -173,7 +173,7 @@ func fetch(ctx context.Context, project string, force bool, stderr io.Writer) (l
 		Now:    time.Now,
 	}
 	listed, err := officialLists(ctx, source, acts.Kinds, stderr)
-	if err != nil { // acts of a list that is not known must not go to the archive
+	if err != nil { // acts of a list that is not known must not be deleted
 		return laws.Report{}, fmt.Errorf("%w, nothing is changed", err)
 	}
 	for i, kind := range acts.Kinds {

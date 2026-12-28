@@ -106,7 +106,7 @@ func (c *Client) bankList(ctx context.Context, u *url.URL) ([]catalog.Listed, er
 			acts = append(acts, catalog.Listed{Address: "http://pravo.gov.ru/proxy/ips/?docbody=&nd=" + name[1], Number: a.Number, Signed: a.Signed, Title: a.Name})
 		}
 	}
-	if len(met) != total { // an incomplete list would send acts to the archive
+	if len(met) != total { // an incomplete list would delete acts
 		return nil, fmt.Errorf("the bank listed %d acts and promised %d at %s", len(met), total, u)
 	}
 	return acts, nil

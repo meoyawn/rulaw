@@ -107,7 +107,7 @@ func TestBankListOfARepublic(t *testing.T) {
 	}
 }
 
-// Acts that a list lacks go to the archive, so half a list must not pass.
+// Acts that a list lacks are deleted, so half a list must not pass.
 func TestIncompleteOfficialListIsAnError(t *testing.T) {
 	t.Parallel()
 	act := listedAct{strings.Repeat("a", 64), "О мерах поддержки", "Указ Президента Российской Федерации", "Действует без изменений", "20240123", "63"}

@@ -149,20 +149,7 @@ func (c *Client) bank(ctx context.Context, u *url.URL, have string) (*Text, erro
 	if t.Document, err = act.ReadHTML("<div" + body); err != nil {
 		return nil, err
 	}
-	t.State = repealNote(t.Document)
 	return t, nil
-}
-
-// repealNote finds the note that the bank puts above the title of a repealed
-// act. Its list of redactions marks acts that lost only a part the same way as
-// those that lost force as a whole.
-func repealNote(d act.Document) string {
-	for _, b := range d.Blocks[:min(len(d.Blocks), 3)] {
-		if strings.HasPrefix(b.Text, "Утратил силу - ") || strings.HasPrefix(b.Text, "Утратило силу - ") {
-			return b.Text
-		}
-	}
-	return ""
 }
 
 var (

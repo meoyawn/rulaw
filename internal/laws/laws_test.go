@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -146,13 +148,31 @@ func (f *fixture) holds(path string, parts ...string) {
 	}
 }
 
+// holdsOnly checks that the folder has no other texts, old ones included.
+func (f *fixture) holdsOnly(paths ...string) {
+	f.t.Helper()
+	var found []string
+	if err := fs.WalkDir(os.DirFS(f.dir), ".", func(path string, _ fs.DirEntry, err error) error {
+		if strings.Count(path, "/") > 1 { // lists of contents lie higher
+			found = append(found, path)
+		}
+		return err
+	}); err != nil {
+		f.t.Fatal(err)
+	}
+	slices.Sort(paths)
+	if !slices.Equal(found, paths) {
+		f.t.Errorf("the folder holds %q, want only %q", found, paths)
+	}
+}
+
 const (
 	taxFile   = "Татарстан/Законы/2002-11-29 № 24-ЗРТ Транспортный налог.md"
 	noiseFile = "Татарстан/Законы/2010-01-12 № 3-ЗРТ Тишина ночью.md"
 	codeFile  = "Россия/Кодексы/Семейный кодекс.md"
 )
 
-func TestNewRedactionReplacesTextAndKeepsOldOneInArchive(t *testing.T) {
+func TestNewRedactionReplacesText(t *testing.T) {
 	t.Parallel()
 	f := newFixture(t)
 	if report := f.fetch(sourcesList); report.Added != 3 || len(report.Failed)+len(report.New) != 0 {
@@ -166,12 +186,11 @@ func TestNewRedactionReplacesTextAndKeepsOldOneInArchive(t *testing.T) {
 	f.now = f.now.AddDate(0, 3, 0)
 	f.site.texts[code] = text("2", "2027-03-01", "Брак заключается онлайн.")
 	report := f.fetch(sourcesList)
-	archived := "Архив/Россия/Кодексы/Семейный кодекс (редакция 2026-12-01).md"
-	if want := []laws.Update{{Path: codeFile, From: "2026-12-01", To: "2027-03-01", Archived: archived}}; !reflect.DeepEqual(report.Updated, want) {
+	if want := []laws.Update{{Path: codeFile, From: "2026-12-01", To: "2027-03-01"}}; !reflect.DeepEqual(report.Updated, want) {
 		t.Errorf("updated %+v, want %+v", report.Updated, want)
 	}
 	f.holds(codeFile, "онлайн", "редакция: 2027-03-01")
-	f.holds(archived, "в ЗАГСе", "редакция: 2026-12-01")
+	f.holdsOnly(codeFile, taxFile, noiseFile)
 }
 
 func TestFailuresKeepTheOldText(t *testing.T) {
@@ -207,6 +226,44 @@ func TestRepealedActIsReportedAndMarked(t *testing.T) {
 	}
 }
 
+func TestRepealNoteAboveTheTitleMeansTheWholeAct(t *testing.T) {
+	t.Parallel()
+	for name, test := range map[string]struct {
+		top  []act.Block
+		want bool
+	}{
+		"whole act":           {[]act.Block{{Text: "Закон от 8 июля 1992 г."}, {Text: "Утратил силу - Закон от 26.12.2002 г. № 37-ЗРТ"}, {Text: "О штрафах"}}, true},
+		"in brackets":         {[]act.Block{{Text: "(Утратил силу - Постановление от 23.09.1998 г. № 574)"}, {Text: "О пособиях"}}, true},
+		"note of the portal":  {[]act.Block{{Text: "МОСКВА"}, {Notes: []string{"Утратило силу с 1 января 2017 г. - Постановление от 20.12.2016 № 689"}}, {Text: "О границах"}}, true},
+		"ruling of the court": {[]act.Block{{Text: "Признано утратившим силу постановлением Пленума от 28.12.2006 г. № 64"}}, true},
+		"broken sentence":     {[]act.Block{{Text: "Об аренде"}, {Text: "Постановлением от 6 июля 2004 г. N 320 настоящее постановление"}, {Text: "признано утратившим силу"}}, true},
+		"one part":            {[]act.Block{{Text: "Утратило силу, за исключением пункта 2 - Постановление от 02.11.2022 № 1967"}, {Text: "О машинах"}}, false},
+		"preamble":            {[]act.Block{{Text: "Принят 28 ноября 2002 года"}, {Text: "(Утратила силу - Закон от 14.10.2010 г. № 73-ЗРТ)"}, {Text: "Статья 1. Ставка"}}, false},
+		"one article":         {[]act.Block{{Text: "О налоге"}, {Text: "Статья 1. Ставка"}, {Text: "(Утратила силу - Закон от 14.10.2010 г. № 73-ЗРТ)"}}, false},
+	} {
+		f := newFixture(t)
+		repealed := f.site.texts[noise]
+		repealed.Document.Blocks = append(test.top, repealed.Document.Blocks...)
+		f.site.texts[noise] = repealed
+		if report := f.fetch(sourcesList); (len(report.Repealed) == 1) != test.want {
+			t.Errorf("%s: repealed %q, want %t", name, report.Repealed, test.want)
+		}
+	}
+}
+
+func TestRepealWaitsForItsDate(t *testing.T) {
+	t.Parallel()
+	f := newFixture(t)
+	f.site.texts[noise] = text("1", "", "Утратил силу с 1 марта 2027 г. - Закон от 20.12.2026 № 90-ЗРТ", "О тишине")
+	if report := f.fetch(sourcesList); len(report.Repealed) != 0 {
+		t.Errorf("the act is in force until March, got %q", report.Repealed)
+	}
+	f.now = f.now.AddDate(0, 3, 0) // the source has nothing new
+	if report := f.fetch(sourcesList); len(report.Repealed) != 1 || f.site.loaded != 3 {
+		t.Errorf("repealed %q after %d downloads, want one act and no new download", report.Repealed, f.site.loaded)
+	}
+}
+
 // Official lists keep naming repealed acts, only the text tells the truth.
 func TestRepealedActOfAnOfficialListIsNotKept(t *testing.T) {
 	t.Parallel()
@@ -238,7 +295,7 @@ func TestRepealedActOfAnOfficialListIsNotKept(t *testing.T) {
 	if report := f.fetchActs(entries.Acts); !reflect.DeepEqual(report.Removed, []string{file}) || report.Total != 3 {
 		t.Errorf("got %+v, want %s removed", report, file)
 	}
-	f.holds("Архив/Татарстан/Постановления/2025-01-10 № 1 О справках (редакция 2025-01-10).md", "Порядок выдачи справок.")
+	f.holdsOnly(codeFile, taxFile, noiseFile)
 }
 
 func TestListedChangesMoveFiles(t *testing.T) {
@@ -251,16 +308,9 @@ func TestListedChangesMoveFiles(t *testing.T) {
 	if !reflect.DeepEqual(report.Removed, []string{taxFile}) || report.Total != 2 {
 		t.Errorf("got %+v, want %s removed", report, taxFile)
 	}
-	f.holds("Архив/Татарстан/Законы/2002-11-29 № 24-ЗРТ Транспортный налог (редакция 2025-11-25).md", "10 рублей")
-	f.holds("Татарстан/Законы/2010-01-12 № 3-ЗРТ Ночной шум.md", "Шуметь ночью нельзя.", "о чём: Ночной шум")
-	if _, err := os.Stat(filepath.Join(f.dir, noiseFile)); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the file with the old name stays: %v", err)
-	}
-
-	f.site.texts[tax] = text("9", "", "Ставка налога 10 рублей.")
-	f.fetch(sourcesList)
-	f.fetch(markdown)
-	f.holds("Архив/Татарстан/Законы/2002-11-29 № 24-ЗРТ Транспортный налог (без даты, проверено "+f.now.Format(time.DateOnly)+").md", "10 рублей")
+	const renamed = "Татарстан/Законы/2010-01-12 № 3-ЗРТ Ночной шум.md"
+	f.holds(renamed, "Шуметь ночью нельзя.", "о чём: Ночной шум")
+	f.holdsOnly(codeFile, renamed)
 }
 
 func TestAmendmentsThatSourceHasNotApplied(t *testing.T) {

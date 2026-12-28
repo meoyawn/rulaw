@@ -1,6 +1,6 @@
 # rulaw
 
-A local knowledge base of Russian law for AI assistants: 10,501 official documents kept current by one command, with retrieval that is measured, not assumed.
+A local knowledge base of Russian law for AI assistants: 10,473 official documents kept current by one command, with retrieval that is measured, not assumed.
 
 [Инструкция на русском](README.ru.md) · [Design decisions](DECISIONS.md) (Russian) · [Research report](reports/Базы%20знаний%20по%20праву%202026.md) (Russian)
 
@@ -8,7 +8,7 @@ An assistant answering a legal question needs the rule that is in force today, a
 
 ```mermaid
 flowchart TB
-  S[Official sites] -->|rulaw-build fetch| L[laws/<br>10,501 Markdown files in git]
+  S[Official sites] -->|rulaw-build fetch| L[laws/<br>10,473 Markdown files in git]
   L -->|rulaw-build index| D[(SQLite<br>FTS5 + vec1<br>24 codes)]
   D -->|rulaw search, get, toc| A[AI assistant]
   L -->|grep, read| A
@@ -30,7 +30,7 @@ flowchart TB
 
 The assistant (Claude Opus 5.6) needed 1.9 queries per question on average. This base was built for the experiment and is not in the repository; the [notes](research_notes/Базы%20знаний%20по%20праву%202026/own_measurements.md) (Russian) describe it. Equal-weight fusion, the usual default, made the first place worse than embeddings alone.
 
-**2. Scale hurts, and local rules suffer first.** The same questions over the whole folder, 539,331 fragments, words only. One question was dropped because its law had been repealed.
+**2. Scale hurts, and local rules suffer first.** The same questions over the whole folder, 538,428 fragments, words only. One question was dropped because its law had been repealed.
 
 | Search over everything | First | First 3 | First 8 | of |
 |---|---:|---:|---:|---:|

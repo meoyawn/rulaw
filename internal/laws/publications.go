@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path"
 	"regexp"
@@ -213,7 +212,7 @@ func (f *Folder) follow(ctx context.Context, list List, entries []catalog.Entry,
 	return nil
 }
 
-// mark writes warnings into outdated texts and archives amendments that all
+// mark writes warnings into outdated texts and deletes amendments that all
 // texts already contain.
 func (f *Folder) mark(bodies map[string]string, manifest *Manifest, report *Report) error {
 	warnings := map[string][]string{}
@@ -226,7 +225,7 @@ func (f *Folder) mark(bodies map[string]string, manifest *Manifest, report *Repo
 			}
 		}
 		if len(left) == 0 {
-			if _, err := f.archive(Act{Path: a.Path, Date: a.Published, CheckedAt: a.Published}); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			if err := f.remove(a.Path); err != nil {
 				return err
 			}
 			delete(manifest.Amendments, address)

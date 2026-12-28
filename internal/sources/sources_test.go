@@ -88,26 +88,6 @@ func TestBankTellsWhichAmendmentsAreNotInTheText(t *testing.T) {
 	}
 }
 
-func TestBankNoteAboveTheTitleMeansTheWholeActIsRepealed(t *testing.T) {
-	t.Parallel()
-	for name, test := range map[string]struct{ text, want string }{
-		"whole act":   {`<p>Закон от 8 июля 1992 г</p><p>Утратил силу - Закон от 26.12.2002 г. № 37-ЗРТ</p><p>Закон о штрафах</p><p>Статья 1. Штраф</p>`, "Утратил силу - Закон от 26.12.2002 г. № 37-ЗРТ"},
-		"one article": {`<p>Закон о налоге</p><p>Статья 1. Ставка</p><p>(Утратила силу - Закон от 14.10.2010 г. № 73-ЗРТ)</p><p>Статья 2. Срок</p>`, ""},
-	} {
-		c := client(t, map[string]string{
-			"docbody":  windows1251(t, `<select name="doc_editions"><option selected>1 - от 14.10.2010 № 73-ЗРТ (не действ.)</option></select><iframe src="?doc_itself=&nd=1&page=1"></iframe>`),
-			"page=all": windows1251(t, `<div id="text_content">`+test.text+`</div>`),
-		})
-		got, err := c.Load(t.Context(), "http://pravo.gov.ru/proxy/ips/?docbody=&nd=1", "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got.State != test.want {
-			t.Errorf("%s: state %q, want %q", name, got.State, test.want)
-		}
-	}
-}
-
 func TestPortalTextWithoutContents(t *testing.T) {
 	t.Parallel()
 	c := client(t, map[string]string{

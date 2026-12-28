@@ -63,11 +63,9 @@ const (
 	manifestFile = "manifest.json"
 	contentsFile = "СОДЕРЖАНИЕ.md"
 	contentsDir  = "Содержание"
-	// Archive holds previous redactions under the same paths.
-	Archive   = "Архив"
-	extension = ".md"
-	minKept   = 0.6 // share of the text that a new version must keep
-	perHost   = 4   // simultaneous requests to one site
+	extension    = ".md"
+	minKept      = 0.6 // share of the text that a new version must keep
+	perHost      = 4   // simultaneous requests to one site
 )
 
 // Source gives texts and lists of official sites.
@@ -90,10 +88,9 @@ type Folder struct {
 
 // Update is one act whose text changed.
 type Update struct {
-	Path     string `json:"path"`
-	From     string `json:"from,omitempty"`
-	To       string `json:"to,omitempty"`
-	Archived string `json:"archived,omitempty"`
+	Path string `json:"path"`
+	From string `json:"from,omitempty"`
+	To   string `json:"to,omitempty"`
 }
 
 // Failure is an act that kept its previous text, if it had any.
@@ -109,7 +106,7 @@ type Report struct {
 	Added     int       `json:"added"`
 	Updated   []Update  `json:"updated,omitempty"`
 	Unchanged int       `json:"unchanged"`
-	Removed   []string  `json:"removed,omitempty"` // texts moved to the archive because the list lost them
+	Removed   []string  `json:"removed,omitempty"` // texts deleted because the list lost them or they are no longer in force
 	Failed    []Failure `json:"failed,omitempty"`
 	Outdated  []string  `json:"outdated,omitempty"` // texts without known later amendments
 	New       []string  `json:"new,omitempty"`      // published acts that the list lacks
@@ -157,15 +154,21 @@ func (f *Folder) Fetch(ctx context.Context, entries []catalog.Entry, force bool)
 					old, known := manifest.Acts[e.Addresses[0]]
 					mu.Unlock()
 					text, source, err := f.load(ctx, e, old, known)
+					state := ""
+					if text != nil || err == nil {
+						var unread error
+						state, unread = f.repealed(text, old, known, now[:len(time.DateOnly)])
+						err = errors.Join(err, unread)
+					}
 
 					mu.Lock()
 					defer mu.Unlock()
 					done++
 					kept := known
-					if err == nil && e.Official && (text == nil && old.State != "" || text != nil && text.State != "") {
+					if err == nil && e.Official && state != "" {
 						err = f.retire(e, old, known, &manifest, &report)
 					} else if text != nil || err == nil { // a text may come without some amendments
-						saved := f.keep(e, old, known, text, source, now, force, &manifest, &report)
+						saved := f.keep(e, old, known, text, state, source, now, force, &manifest, &report)
 						kept = known || saved == nil
 						err = errors.Join(err, saved)
 					}
@@ -313,8 +316,8 @@ func (f *Folder) loadAct(ctx context.Context, e catalog.Entry, old Act, known bo
 	return best, from, nil
 }
 
-// keep writes a new text and archives the one it replaces.
-func (f *Folder) keep(e catalog.Entry, old Act, known bool, text *sources.Text, source, now string, force bool, manifest *Manifest, report *Report) error {
+// keep writes a new text instead of the old one.
+func (f *Folder) keep(e catalog.Entry, old Act, known bool, text *sources.Text, state, source, now string, force bool, manifest *Manifest, report *Report) error {
 	target := e.Path + extension
 	if text == nil {
 		if old.Path != target {
@@ -322,12 +325,12 @@ func (f *Folder) keep(e catalog.Entry, old Act, known bool, text *sources.Text, 
 				return err
 			}
 		}
-		moved := old.Path != target || old.Topic != e.Topic || old.Label != e.Label || old.Title != e.Title
+		changed := old.Path != target || old.Topic != e.Topic || old.Label != e.Label || old.Title != e.Title || old.State != state
 		old.Path, old.Topic, old.Label, old.Title, old.Level, old.CheckedAt = target, e.Topic, e.Label, e.Title, e.Level, now
-		old.Number, old.Signed = e.Number, e.Signed
+		old.Number, old.Signed, old.State = e.Number, e.Signed, state
 		manifest.Acts[e.Addresses[0]] = old
 		report.Unchanged++
-		if moved {
+		if changed {
 			return f.refreshHeader(old)
 		}
 		return nil
@@ -338,7 +341,7 @@ func (f *Folder) keep(e catalog.Entry, old Act, known bool, text *sources.Text, 
 	}
 	fresh := Act{
 		Topic: e.Topic, Label: e.Label, Title: e.Title, Number: e.Number, Signed: e.Signed, Level: e.Level, Path: target, Source: source,
-		Key: text.Key, Date: text.Date, Next: text.Next, State: text.State, Missing: text.Missing, Appended: text.Appended, Scanned: text.Scanned, Tables: text.Tables,
+		Key: text.Key, Date: text.Date, Next: text.Next, State: state, Missing: text.Missing, Appended: text.Appended, Scanned: text.Scanned, Tables: text.Tables,
 		Reader: act.Version, CheckedAt: now,
 	}
 	today := f.Now().Format(time.DateOnly)
@@ -359,18 +362,15 @@ func (f *Folder) keep(e catalog.Entry, old Act, known bool, text *sources.Text, 
 			if !force && float64(len(is)) < minKept*float64(len(was)) {
 				return fmt.Errorf("the new text has %d characters instead of %d, keeping the old one; pass --force if this is right", utf8.RuneCountInString(is), utf8.RuneCountInString(was))
 			}
-			changed := Update{Path: target, From: old.Date, To: fresh.Date}
 			if old.Key != fresh.Key && before != body {
-				changed.Archived, err = f.archive(old)
-				if err != nil {
-					return err
-				}
-				report.Updated = append(report.Updated, changed)
+				report.Updated = append(report.Updated, Update{Path: target, From: old.Date, To: fresh.Date})
 			} else {
-				if err := os.Remove(f.file(old.Path)); err != nil {
+				report.Unchanged++
+			}
+			if old.Path != target {
+				if err := f.remove(old.Path); err != nil {
 					return err
 				}
-				report.Unchanged++
 			}
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return err
@@ -392,7 +392,7 @@ func (f *Folder) retire(e catalog.Entry, old Act, known bool, manifest *Manifest
 	if !known {
 		return nil
 	}
-	if _, err := f.archive(old); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := f.remove(old.Path); err != nil {
 		return err
 	}
 	delete(manifest.Acts, e.Addresses[0])
@@ -400,7 +400,7 @@ func (f *Folder) retire(e catalog.Entry, old Act, known bool, manifest *Manifest
 	return nil
 }
 
-// dropUnlisted archives texts whose lines left the list.
+// dropUnlisted deletes texts whose lines left the list.
 func (f *Folder) dropUnlisted(entries []catalog.Entry, manifest *Manifest, report *Report) error {
 	listed := map[string]bool{}
 	for _, e := range entries {
@@ -410,7 +410,7 @@ func (f *Folder) dropUnlisted(entries []catalog.Entry, manifest *Manifest, repor
 		if listed[address] {
 			continue
 		}
-		if _, err := f.archive(a); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := f.remove(a.Path); err != nil {
 			return err
 		}
 		delete(manifest.Acts, address)
@@ -419,22 +419,13 @@ func (f *Folder) dropUnlisted(entries []catalog.Entry, manifest *Manifest, repor
 	return nil
 }
 
-// archive moves a text away and returns its new place.
-func (f *Folder) archive(a Act) (string, error) {
-	base := strings.TrimSuffix(a.Path, extension)
-	edition := "редакция " + a.Date
-	if a.Date == "" { // the source gave no date, so only the day of the last check is known
-		edition = "без даты, проверено " + a.CheckedAt[:len(time.DateOnly)]
+// remove deletes a text. The folder holds only what is in force now; git
+// remembers the rest.
+func (f *Folder) remove(path string) error {
+	if err := os.Remove(f.file(path)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
-	place := filepath.ToSlash(filepath.Join(Archive, fmt.Sprintf("%s (%s)%s", base, edition, extension)))
-	for n := 2; ; n++ {
-		if _, err := os.Stat(f.file(place)); errors.Is(err, fs.ErrNotExist) {
-			return place, f.move(a.Path, place)
-		} else if err != nil {
-			return "", err
-		}
-		place = filepath.ToSlash(filepath.Join(Archive, fmt.Sprintf("%s (%s, %d)%s", base, edition, n, extension)))
-	}
+	return nil
 }
 
 func (f *Folder) move(from, to string) error {
