@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,14 +16,17 @@ import (
 	"path/filepath"
 	"strconv"
 
-	_ "modernc.org/sqlite" // database driver
+	"github.com/tailscale/sqlite"
 
 	"github.com/meoyawn/rulaw/internal/embed"
+	_ "github.com/meoyawn/rulaw/internal/vec1" // search by vectors
 )
 
 // Schema changes whenever an older reader would misread the file.
-const Schema = 1
+const Schema = 2
 
+// The table meaning keeps the vectors under the row numbers of the table
+// vectors. An input names its act, so a vector belongs to one document.
 const schemaSQL = `
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS documents(
@@ -58,10 +62,11 @@ CREATE TABLE IF NOT EXISTS chunks(
 ) STRICT;
 CREATE INDEX IF NOT EXISTS chunks_article ON chunks(article);
 CREATE INDEX IF NOT EXISTS chunks_input ON chunks(input);
-CREATE TABLE IF NOT EXISTS vectors(id INTEGER PRIMARY KEY, input BLOB NOT NULL UNIQUE, vector BLOB NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS vectors(id INTEGER PRIMARY KEY, input BLOB NOT NULL UNIQUE) STRICT;
 CREATE VIRTUAL TABLE IF NOT EXISTS words USING fts5(
 	heading, body, content='', contentless_delete=1, tokenize="unicode61 remove_diacritics 0 tokenchars '.-'"
-);`
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS meaning USING vec1(vector, document);`
 
 // ErrMissing means that no database has been built yet.
 var ErrMissing = errors.New("knowledge base not found")
@@ -95,11 +100,20 @@ func Create(ctx context.Context, path string) (*DB, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("%s has schema %s, this rulaw-build writes schema %d: move the file away and rebuild", path, version, Schema)
 	}
-	if _, err := db.sql.ExecContext(ctx, schemaSQL); err != nil {
+	if err := db.script(ctx, schemaSQL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("create schema: %w", err)
 	}
 	return db, db.SetMeta(ctx, "schema", strconv.Itoa(Schema))
+}
+
+// script runs several statements.
+func (db *DB) script(ctx context.Context, statements string) error {
+	conn, err := db.sql.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	return errors.Join(sqlite.ExecScript(conn, statements), conn.Close())
 }
 
 // Open opens an existing database for reading only. All reads see one snapshot,
@@ -130,16 +144,14 @@ func Open(ctx context.Context, path string) (*DB, error) {
 }
 
 func open(ctx context.Context, path, mode string) (*DB, error) {
-	query := url.Values{"mode": {mode}, "_pragma": {"busy_timeout(10000)", "foreign_keys(1)", "mmap_size(1073741824)"}}
+	settings := "PRAGMA busy_timeout=10000; PRAGMA foreign_keys=1; PRAGMA mmap_size=1073741824;"
 	if mode != "ro" {
-		query.Add("_pragma", "journal_mode(WAL)")
-		query.Add("_pragma", "synchronous(NORMAL)")
+		settings += "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
 	}
-	source := url.URL{Scheme: "file", Path: path, RawQuery: query.Encode()}
-	handle, err := sql.Open("sqlite", source.String())
-	if err != nil {
-		return nil, err
-	}
+	source := url.URL{Scheme: "file", Path: path, RawQuery: url.Values{"mode": {mode}}.Encode()}
+	handle := sql.OpenDB(sqlite.Connector(source.String(), func(_ context.Context, conn driver.ConnPrepareContext) error {
+		return sqlite.ExecScript(conn.(sqlite.SQLConn), settings)
+	}, nil))
 	if err := handle.PingContext(ctx); err != nil {
 		_ = handle.Close()
 		return nil, fmt.Errorf("open %s: %w", path, err)

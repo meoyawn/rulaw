@@ -9,7 +9,7 @@ An assistant answering a legal question needs the rule that is in force today, a
 ```mermaid
 flowchart TB
   S[Official sites] -->|rulaw-build fetch| L[laws/<br>10,501 Markdown files in git]
-  L -->|rulaw-build index| D[(SQLite<br>FTS5 + vectors<br>24 codes)]
+  L -->|rulaw-build index| D[(SQLite<br>FTS5 + vec1<br>24 codes)]
   D -->|rulaw search, get, toc| A[AI assistant]
   L -->|grep, read| A
 ```
@@ -56,6 +56,7 @@ Embeddings cover only the codes so far. The rest, about 515,000 fragments at 2.9
 - **Fails closed.** An incomplete list stops the update, and a text that suddenly lost 40% of its length does not replace the old one. Otherwise a bad reply from a server would quietly delete laws.
 - **Copes with real sources.** The state portal drops up to half of requests; the state bank fails on far pages, so it is read year by year. Text is always preferred to a scan, and macOS OCR is the last resort. See [`internal/sources`](internal/sources).
 - **Splits by structure.** Articles are cut along their own parts, and each fragment carries its code, chapter and title. Article 158¹ is indexed as 158.1, not 1581. See [`internal/act`](internal/act).
+- **Searches vectors inside SQLite.** [vec1](https://sqlite.org/vec1), the extension by the SQLite authors, compares one bit per number and then ranks 1,600 candidates exactly. On 24,328 fragments that takes 13 ms instead of 120 for a full scan and returns 99.9% of the same top 200. The scores on the 50 questions above did not change. See [`internal/vec1`](internal/vec1).
 - **Runs the model in-process.** Giga-Embeddings 3B goes through `llama.cpp` and cgo on the GPU. A semantic search takes about 1 s including loading the model, then frees the memory. See [`internal/embed`](internal/embed).
 - **Recomputes only what changed.** An update with no news takes 10 minutes for the texts and 1 second for the index.
 - **Checks its own benchmark.** Each question stores a quote from the right article, so a changed law breaks the evaluation instead of silently spoiling it.
@@ -64,6 +65,7 @@ Embeddings cover only the codes so far. The rest, about 515,000 fragments at 2.9
 
 - The questions were written by a model from the article text, each with one right article. Real questions are vaguer and often need several rules at once. Kazan and Tatarstan have only about 20 questions each.
 - The assistant was measured on the smaller base, not on the whole folder.
+- The speed and accuracy of vector search were measured on the codes only, not at the size of the whole folder.
 - Orders of ministries and rulings in individual cases are left out on purpose: the state bank does not reliably mark repealed orders, and there are millions of rulings.
 - One-off acts are filtered out by title, so a useful act can be missed.
 
@@ -89,6 +91,6 @@ go run ./eval/corpus
 
 ## License
 
-The code is [MIT](LICENSE). `llama.cpp` and `libomp` ship with their own licenses in `internal/embed/llama/lib`. The texts in `laws/` are official documents, which Russian copyright does not cover (Civil Code, article 1259, paragraph 6).
+The code is [MIT](LICENSE). `llama.cpp` and `libomp` ship with their own licenses in `internal/embed/llama/lib`, and `vec1.c` is in the public domain. The texts in `laws/` are official documents, which Russian copyright does not cover (Civil Code, article 1259, paragraph 6).
 
 This is not legal advice. Every file links to its official source: check it before relying on the text.

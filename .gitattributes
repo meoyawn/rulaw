@@ -1,2 +1,3 @@
 laws/** linguist-documentation
 internal/embed/llama/** linguist-vendored
+internal/vec1/vec1.c linguist-vendored

@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -20,8 +21,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tailscale/sqlite"
+	_ "github.com/tailscale/sqlite/cgoregister"
 	"golang.org/x/sync/errgroup"
-	_ "modernc.org/sqlite"
 
 	"github.com/meoyawn/rulaw/internal/act"
 	"github.com/meoyawn/rulaw/internal/words"
@@ -81,10 +83,9 @@ func run(ctx context.Context, dir string, verbose bool) error {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(temp) }()
-	db, err := sql.Open("sqlite", "file:"+filepath.Join(temp, "words.db")+"?_pragma=synchronous(off)&_pragma=journal_mode(off)&_pragma=mmap_size(4294967296)")
-	if err != nil {
-		return err
-	}
+	db := sql.OpenDB(sqlite.Connector("file:"+filepath.Join(temp, "words.db"), func(_ context.Context, conn driver.ConnPrepareContext) error {
+		return sqlite.ExecScript(conn.(sqlite.SQLConn), "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA mmap_size=4294967296;")
+	}, nil))
 	defer func() { _ = db.Close() }()
 	fragments, err := index(ctx, db, units)
 	if err != nil {

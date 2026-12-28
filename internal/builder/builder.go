@@ -221,7 +221,10 @@ func (b *Builder) Embed(ctx context.Context) (int, error) {
 			reported = time.Now()
 		}
 	}
-	return done, b.db.PruneVectors(ctx)
+	if err := b.db.PruneVectors(ctx); err != nil {
+		return done, err
+	}
+	return done, b.db.IndexVectors(ctx)
 }
 
 func (b *Builder) saveModel(ctx context.Context) error {

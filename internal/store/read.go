@@ -3,11 +3,8 @@ package store
 import (
 	"cmp"
 	"context"
-	"database/sql"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
-	"math"
 	"regexp"
 	"slices"
 	"strconv"
@@ -107,50 +104,38 @@ func (db *DB) MatchWords(ctx context.Context, expression string, documents []str
 		ORDER BY score DESC, c.id LIMIT ?`, headingWeight, expression, len(documents) == 0, encode(documents), limit)
 }
 
-// MatchVector ranks fragments by cosine similarity to a normalized vector.
+// candidates is how many fragments get an exact comparison. The index compares
+// only signs of numbers, one bit instead of 32.
+const candidates = 1600
+
+// MatchVector ranks fragments by cosine similarity to a normalized vector. No
+// documents means all.
 func (db *DB) MatchVector(ctx context.Context, vector []float32, documents []string, limit int) ([]Match, error) {
-	rows, err := db.sql.QueryContext(ctx, `SELECT c.id, c.article, v.vector
-		FROM chunks c JOIN vectors v ON v.input IS c.input JOIN articles a ON a.id IS c.article
-		WHERE ? OR a.document IN (SELECT value FROM json_each(?))`, len(documents) == 0, encode(documents))
-	if err != nil {
-		return nil, err
+	// vec1 filters by one value at a time.
+	filters := []string{""}
+	if len(documents) > 0 {
+		filters = documents
 	}
-	defer func() { _ = rows.Close() }()
 	var matches []Match
-	var packed sql.RawBytes // no copy: a scan reads hundreds of megabytes
-	for rows.Next() {
-		var m Match
-		if err := rows.Scan(&m.Chunk, &m.Article, &packed); err != nil {
-			return nil, err
+	for _, document := range filters {
+		where, args := "", []any{packVector(vector), encode(map[string]int{"K": max(candidates, limit)})}
+		if document != "" {
+			where, args = "WHERE document IS ?3", append(args, document)
 		}
-		if len(packed) != 4*len(vector) {
-			return nil, fmt.Errorf("fragment %d has a vector of %d numbers, the question has %d: run rulaw-build update", m.Chunk, len(packed)/4, len(vector))
+		found, err := query(ctx, db.sql, func(scan func(...any) error) (m Match, err error) {
+			err = scan(&m.Chunk, &m.Article, &m.Score)
+			return m, err
+		}, `WITH near AS MATERIALIZED (SELECT rowid id, 1 - vec1_cos_distance(vector, ?1) score FROM meaning(?1, ?2) `+where+`)
+			SELECT c.id, c.article, near.score FROM near JOIN vectors v ON v.id IS near.id JOIN chunks c ON c.input IS v.input`, args...)
+		if err != nil {
+			return nil, fmt.Errorf("search by vector of %d numbers: %w", len(vector), err)
 		}
-		m.Score = float64(dot(vector, packed))
-		matches = append(matches, m)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+		matches = append(matches, found...)
 	}
 	slices.SortFunc(matches, func(a, b Match) int {
 		return cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(a.Chunk, b.Chunk))
 	})
 	return matches[:min(limit, len(matches))], nil
-}
-
-func dot(v []float32, packed []byte) float32 {
-	var a, b, c, d float32
-	for len(v) >= 4 && len(packed) >= 16 {
-		a += v[0] * math.Float32frombits(binary.LittleEndian.Uint32(packed))
-		b += v[1] * math.Float32frombits(binary.LittleEndian.Uint32(packed[4:]))
-		c += v[2] * math.Float32frombits(binary.LittleEndian.Uint32(packed[8:]))
-		d += v[3] * math.Float32frombits(binary.LittleEndian.Uint32(packed[12:]))
-		v, packed = v[4:], packed[16:]
-	}
-	for i, x := range v {
-		a += x * math.Float32frombits(binary.LittleEndian.Uint32(packed[4*i:]))
-	}
-	return a + b + c + d
 }
 
 var digits = regexp.MustCompile(`\d+`)

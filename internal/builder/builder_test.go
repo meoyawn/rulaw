@@ -272,6 +272,9 @@ func TestUpdateReplacesOnlyChangedArticles(t *testing.T) {
 	if got := f.find("ежемесячная премия", search.Words()); !reflect.DeepEqual(got, []string{"ст. 3.1 КТМ"}) {
 		t.Errorf("new article by words: %v", got)
 	}
+	if got := f.find("ежемесячная премия", search.Meaning()); !reflect.DeepEqual(got, []string{"ст. 3.1 КТМ"}) {
+		t.Errorf("new article by meaning: %v", got)
+	}
 	if got := f.find("штраф", search.Words()); got != nil {
 		t.Errorf("old wording is still found: %v", got)
 	}

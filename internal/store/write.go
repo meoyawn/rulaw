@@ -178,8 +178,9 @@ func inputKey(model, input string) []byte {
 
 // Pending is a fragment waiting for its vector.
 type Pending struct {
-	Key   []byte
-	Input string
+	Key      []byte
+	Document string
+	Input    string
 }
 
 // PendingInputs returns up to limit fragments without vectors. Small acts go
@@ -193,9 +194,9 @@ func (db *DB) PendingInputs(ctx context.Context, limit int) ([]Pending, error) {
 		fragment string
 	}
 	rows, err := query(ctx, db.sql, func(scan func(...any) error) (r row, err error) {
-		err = scan(&r.pending.Key, &r.name, &r.article.Number, &r.article.Title, &r.path, &r.fragment)
+		err = scan(&r.pending.Key, &r.pending.Document, &r.name, &r.article.Number, &r.article.Title, &r.path, &r.fragment)
 		return r, err
-	}, `SELECT c.input, d.name, a.number, a.title, a.path, c.text
+	}, `SELECT c.input, d.code, d.name, a.number, a.title, a.path, c.text
 		FROM chunks c JOIN articles a ON a.id IS c.article JOIN documents d ON d.code IS a.document
 		JOIN (SELECT document, sum(length(parts)) size FROM articles GROUP BY document) s ON s.document IS d.code
 		WHERE NOT EXISTS (SELECT 1 FROM vectors v WHERE v.input IS c.input)
@@ -223,8 +224,16 @@ func (db *DB) PendingInputs(ctx context.Context, limit int) ([]Pending, error) {
 func (db *DB) SaveVectors(ctx context.Context, batch []Pending, vectors [][]float32) error {
 	return db.transact(ctx, func(tx *sql.Tx) error {
 		for i, p := range batch {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO vectors(input, vector) VALUES(?, ?) ON CONFLICT(input) DO NOTHING`,
-				p.Key, packVector(vectors[i])); err != nil {
+			inserted, err := tx.ExecContext(ctx, `INSERT INTO vectors(input) VALUES(?)`, p.Key)
+			if err != nil {
+				return err
+			}
+			id, err := inserted.LastInsertId()
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO meaning(rowid, vector, document) VALUES(?, ?, ?)`,
+				id, packVector(vectors[i]), p.Document); err != nil {
 				return err
 			}
 		}
@@ -234,8 +243,35 @@ func (db *DB) SaveVectors(ctx context.Context, batch []Pending, vectors [][]floa
 
 // PruneVectors deletes vectors that no fragment uses any more.
 func (db *DB) PruneVectors(ctx context.Context) error {
-	_, err := db.sql.ExecContext(ctx, `DELETE FROM vectors WHERE NOT EXISTS (SELECT 1 FROM chunks c WHERE c.input IS vectors.input)`)
-	return err
+	return db.transact(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM vectors WHERE NOT EXISTS (SELECT 1 FROM chunks c WHERE c.input IS vectors.input)`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM meaning WHERE rowid NOT IN (SELECT id FROM vectors)`)
+		return err
+	})
+}
+
+const indexKey = "vector_index"
+
+// IndexVectors packs the vectors into an index that keeps one bit of every
+// number. Without it a search reads all vectors in full: the result is the
+// same, only slower. Vectors saved later join the index by themselves. This
+// index learns nothing from the vectors but their length, so one is enough.
+func (db *DB) IndexVectors(ctx context.Context) error {
+	const parameters = `{"quantizer":"bq","distance":"cos"}`
+	return db.transact(ctx, func(tx *sql.Tx) error {
+		var built, count int
+		if err := tx.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM meta WHERE key IS ? AND value IS ?), (SELECT count(*) FROM vectors)`,
+			indexKey, parameters).Scan(&built, &count); err != nil || built > 0 || count == 0 {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO meaning(cmd, arg) SELECT 'rebuild', vec1_train(vector, ?) FROM (SELECT vector FROM meaning LIMIT 1)`, parameters); err != nil {
+			return fmt.Errorf("index vectors: %w", err)
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO meta VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, indexKey, parameters)
+		return err
+	})
 }
 
 func (db *DB) transact(ctx context.Context, work func(*sql.Tx) error) error {
