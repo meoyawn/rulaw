@@ -7,7 +7,7 @@ A local knowledge base of Russian law for AI assistants: 10,501 official documen
 An assistant answering a legal question needs the rule that is in force today, at the right level: federal, regional or city. rulaw collects those texts from official state, court and city sites, keeps them as Markdown in git, and gives the assistant search and exact lookup. It runs on a laptop, with no server and no paid API.
 
 ```mermaid
-flowchart LR
+flowchart TB
   S[Official sites] -->|rulaw-build fetch| L[laws/<br>10,501 Markdown files in git]
   L -->|rulaw-build index| D[(SQLite<br>FTS5 + vectors<br>24 codes)]
   D -->|rulaw search, get, toc| A[AI assistant]
